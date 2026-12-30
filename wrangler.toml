@@ -1,7 +1,4 @@
 name = "gmodp2p-signaling"
 main = "index.js"
 compatibility_date = "2026-12-30"
-
-[[kv_namespaces]]
-binding = "DB"
-id = "REEMPLAZA_CON_EL_ID_DE_TU_KV"
+workers_dev = true
