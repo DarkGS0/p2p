@@ -1,27 +1,24 @@
 /*
- * GMODP2P Signaling Worker - normal Worker, no KV, no Durable Objects.
- *
- * IMPORTANT:
- * State is kept only in this Worker isolate's memory. Cloudflare can start
- * another isolate, recycle this one, or route requests to another location.
- * Therefore this build is for API/UI testing only, not reliable public rooms.
+ * GMODP2P signaling Worker, deployed as Worker "p2p".
+ * One Durable Object per room provides persistent, serialized room state.
+ * No KV or D1 database is used. Game packets remain peer-to-peer UDP.
  */
 
-const ROOM_TTL_MS = 3 * 60 * 1000;
-const SIGNAL_TTL_MS = 90 * 1000;
-const MAX_ROOMS_PER_ISOLATE = 500;
-const MAX_SIGNALS_PER_PEER = 64;
-const MAX_BODY_BYTES = 16 * 1024;
+const VERSION = "1.0.0";
+const ROOM_TTL_MS = 30 * 60 * 1000;
+const MEMBER_IDLE_MS = 75 * 1000;
+const CLOSED_GRACE_MS = 2 * 60 * 1000;
+const SIGNAL_TTL_MS = 5 * 60 * 1000;
+const MAX_BODY_BYTES = 32 * 1024;
+const MAX_SIGNALS_PER_PEER = 128;
+const MAX_CHAT_LENGTH = 700;
 const TOKEN_RE = /^[A-Z2-9]{4}-[A-Z2-9]{4}-[A-Z2-9]{4}$/;
+const PEER_RE = /^[A-Za-z0-9_-]{8,64}$/;
 
-// Volatile in-memory state: deliberately no env.DB / KV / Durable Objects.
-const rooms = new Map();
-const signalQueues = new Map();
-
-const corsHeaders = {
+const CORS = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Methods": "GET,POST,OPTIONS",
-  "Access-Control-Allow-Headers": "Content-Type",
+  "Access-Control-Allow-Headers": "Content-Type, Authorization",
   "Access-Control-Max-Age": "86400",
   "Cache-Control": "no-store"
 };
@@ -29,72 +26,53 @@ const corsHeaders = {
 function json(data, status = 200) {
   return new Response(JSON.stringify(data), {
     status,
-    headers: { ...corsHeaders, "Content-Type": "application/json; charset=utf-8" }
+    headers: { ...CORS, "Content-Type": "application/json; charset=utf-8" }
   });
 }
-
-function error(message, status = 400, code = "bad_request") {
+function fail(message, status = 400, code = "bad_request") {
   return json({ ok: false, error: message, code }, status);
 }
-
+function clean(value, fallback, max) {
+  if (typeof value !== "string") return fallback;
+  const text = value.trim().replace(/[\u0000-\u001f\u007f]/g, "");
+  return (text || fallback).slice(0, max);
+}
+function validToken(value) { return typeof value === "string" && TOKEN_RE.test(value); }
+function validPeer(value) { return typeof value === "string" && PEER_RE.test(value); }
+function clamp(value, fallback, min, max) {
+  const n = Number(value);
+  return Number.isFinite(n) ? Math.max(min, Math.min(max, Math.floor(n))) : fallback;
+}
 async function readJson(request) {
   const length = Number(request.headers.get("content-length") || 0);
   if (length > MAX_BODY_BYTES) return { tooLarge: true };
   const raw = await request.text();
   if (raw.length > MAX_BODY_BYTES) return { tooLarge: true };
-  try { return JSON.parse(raw); } catch { return null; }
+  try { return JSON.parse(raw); } catch (_) { return null; }
 }
-
-function cleanText(value, fallback, maxLength) {
-  if (typeof value !== "string") return fallback;
-  const result = value.trim().replace(/[\u0000-\u001f\u007f]/g, "");
-  return (result || fallback).slice(0, maxLength);
+async function sha256Hex(text) {
+  const bytes = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
+  return Array.from(new Uint8Array(bytes)).map(x => x.toString(16).padStart(2, "0")).join("");
 }
-
-function validToken(value) {
-  return typeof value === "string" && TOKEN_RE.test(value);
+function constantTimeEqual(a, b) {
+  if (typeof a !== "string" || typeof b !== "string" || a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return diff === 0;
 }
-
-function validPeerId(value) {
-  return typeof value === "string" && /^[A-Za-z0-9_-]{8,64}$/.test(value);
+function bearerKey(request) {
+  const header = request.headers.get("Authorization") || "";
+  return header.startsWith("Bearer ") ? header.slice(7) : "";
 }
-
-function clampNumber(value, fallback, min, max) {
-  const number = Number(value);
-  if (!Number.isFinite(number)) return fallback;
-  return Math.max(min, Math.min(max, Math.floor(number)));
+function newSecret() {
+  const bytes = crypto.getRandomValues(new Uint8Array(32));
+  let raw = "";
+  for (const b of bytes) raw += String.fromCharCode(b);
+  return btoa(raw).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
 }
-
-function queueKey(token, peerId) {
-  return `${token}:${peerId}`;
+function publicMember(member) {
+  return { id: member.id, name: member.name, status: member.status, isHost: !!member.isHost, joinedAt: member.joinedAt };
 }
-
-function cleanup() {
-  const now = Date.now();
-  for (const [token, room] of rooms) {
-    if (now - room.updatedAt > ROOM_TTL_MS) {
-      rooms.delete(token);
-      for (const memberId of room.members) signalQueues.delete(queueKey(token, memberId));
-    }
-  }
-  for (const [key, queue] of signalQueues) {
-    const fresh = queue.filter(item => now - item.createdAt <= SIGNAL_TTL_MS);
-    if (fresh.length) signalQueues.set(key, fresh);
-    else signalQueues.delete(key);
-  }
-}
-
-function getRoom(token) {
-  if (!validToken(token)) return null;
-  const room = rooms.get(token);
-  if (!room) return null;
-  if (Date.now() - room.updatedAt > ROOM_TTL_MS) {
-    rooms.delete(token);
-    return null;
-  }
-  return room;
-}
-
 function publicRoom(room) {
   return {
     token: room.token,
@@ -102,194 +80,347 @@ function publicRoom(room) {
     name: room.name,
     map: room.map,
     maxPlayers: room.maxPlayers,
-    players: room.members.size,
+    players: Object.keys(room.members).length,
     port: room.port,
     createdAt: room.createdAt,
-    updatedAt: room.updatedAt
+    updatedAt: room.updatedAt,
+    closed: !!room.closed
   };
 }
 
-function enqueueSignal(token, from, to, kind, data) {
-  const key = queueKey(token, to);
-  const queue = signalQueues.get(key) || [];
-  if (queue.length >= MAX_SIGNALS_PER_PEER) queue.shift();
-  queue.push({
-    id: crypto.randomUUID(),
-    from,
-    to,
-    kind,
-    data,
-    createdAt: Date.now()
-  });
-  signalQueues.set(key, queue);
-}
-
 export default {
-  async fetch(request) {
-    cleanup();
-
-    if (request.method === "OPTIONS") {
-      return new Response(null, { status: 204, headers: corsHeaders });
+  async fetch(request, env) {
+    if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: CORS });
+    const url = new URL(request.url);
+    if (request.method === "GET" && (url.pathname === "/" || url.pathname === "/api/health")) {
+      const configured = !!(env && env.ROOMS);
+      return json({ ok: true, service: "GMODP2P Signaling", version: VERSION,
+        mode: configured ? "durable-object-per-room" : "misconfigured",
+        storage: configured ? "cloudflare-durable-object-sqlite" : "unavailable",
+        persistent: configured, gameTrafficRelayed: false });
+    }
+    if (request.method === "GET" && url.pathname === "/api/info") {
+      return json({ ok: true, service: "GMODP2P Signaling", version: VERSION,
+        endpoints: [
+          "POST /api/room/create", "POST /api/room/join", "GET /api/room/members",
+          "POST /api/room/heartbeat", "POST /api/room/member-heartbeat", "POST /api/room/peer-status", "POST /api/room/leave",
+          "POST /api/room/kick", "POST /api/room/ban", "POST /api/room/unban",
+          "GET /api/room/bans", "POST /api/signal/send", "GET /api/signal/poll",
+          "POST /api/chat/send", "POST /api/chat/private"
+        ], storage: env && env.ROOMS ? "durable-object-sqlite" : "unavailable", persistent: !!(env && env.ROOMS),
+        gameTrafficRelayed: false, note: "Solo señalización y estado de sala; el tráfico del juego no pasa por Cloudflare." });
+    }
+    if (request.method === "GET" && url.pathname === "/api/rooms") {
+      // No public browser is used by the launcher; room tokens are private invitations.
+      return json({ ok: true, rooms: [], discovery: "invite-token-only" });
     }
 
+    let token = url.searchParams.get("token") || "";
+    if (!token && request.method === "POST") {
+      const clone = request.clone();
+      const body = await readJson(clone);
+      if (body && body.tooLarge) return fail("La solicitud es demasiado grande.", 413, "body_too_large");
+      token = body && typeof body.token === "string" ? body.token : "";
+    }
+    if (!validToken(token)) return fail("Token de sala no válido.", 400, "invalid_token");
+    if (!env || !env.ROOMS) return fail("Falta el binding Durable Object ROOMS.", 503, "missing_binding");
+    const id = env.ROOMS.idFromName(token);
+    const stub = env.ROOMS.get(id);
+    return stub.fetch(new Request(request.url, request));
+  }
+};
+
+export class GMODP2PRoom {
+  constructor(state, env) {
+    this.state = state;
+    this.env = env;
+    // Serialize room mutations across awaits. A Durable Object is single-threaded,
+    // but separate requests can interleave while storage promises are pending.
+    this.serial = Promise.resolve();
+  }
+
+  fetch(request) {
+    const result = this.serial.then(() => this.handle(request));
+    this.serial = result.then(() => undefined, () => undefined);
+    return result;
+  }
+
+  async getRoom() {
+    const room = await this.state.storage.get("room");
+    if (!room) return null;
+    const now = Date.now();
+    if (room.closed && now - room.closedAt > CLOSED_GRACE_MS) return null;
+    const hostLastSeen = room.members && room.members[room.hostId] ? Number(room.members[room.hostId].lastSeen || room.updatedAt) : Number(room.updatedAt || 0);
+    if (!room.closed && now - hostLastSeen > ROOM_TTL_MS) return null;
+    if (!room.closed) {
+      let changed = false;
+      for (const [peerId, member] of Object.entries(room.members)) {
+        if (peerId === room.hostId) continue;
+        if (now - Number(member.lastSeen || member.joinedAt || 0) <= MEMBER_IDLE_MS) continue;
+        delete room.members[peerId];
+        room.revoked[peerId] = { expiresAt: now + SIGNAL_TTL_MS, action: "disconnected", keyHash: member.keyHash };
+        await this.broadcast(room, "member_left", { peerId, name: member.name, reason: "timeout" }, peerId, member.name, peerId);
+        changed = true;
+      }
+      if (changed) await this.save(room);
+    }
+    return room;
+  }
+
+  async save(room) {
+    room.updatedAt = Date.now();
+    await this.state.storage.put("room", room);
+  }
+
+  async enqueue(room, peerId, kind, data, from, fromName) {
+    const key = "queue:" + peerId;
+    const queue = (await this.state.storage.get(key)) || [];
+    const now = Date.now();
+    const fresh = queue.filter(item => now - item.createdAt <= SIGNAL_TTL_MS);
+    if (fresh.length >= MAX_SIGNALS_PER_PEER) fresh.splice(0, fresh.length - MAX_SIGNALS_PER_PEER + 1);
+    fresh.push({ id: crypto.randomUUID(), token: room.token, from: from || "system", fromName: fromName || "GMODP2P",
+      to: peerId, kind, data: data || {}, createdAt: now });
+    await this.state.storage.put(key, fresh);
+  }
+
+  async broadcast(room, kind, data, from, fromName, exceptId) {
+    for (const memberId of Object.keys(room.members)) {
+      if (memberId !== exceptId) await this.enqueue(room, memberId, kind, data, from, fromName);
+    }
+  }
+
+  async hostAuthorized(room, body, request) {
+    const hostId = body && body.hostId ? body.hostId : room.hostId;
+    const suppliedKey = body && typeof body.hostKey === "string" ? body.hostKey : bearerKey(request);
+    if (hostId !== room.hostId || typeof suppliedKey !== "string" || suppliedKey.length < 32) return false;
+    const supplied = await sha256Hex(suppliedKey);
+    return constantTimeEqual(supplied, room.hostKeyHash);
+  }
+
+  async peerAuthorized(room, peerId, request, revokedEntry) {
+    const suppliedKey = bearerKey(request);
+    if (typeof suppliedKey !== "string" || suppliedKey.length < 32) return false;
+    if (peerId === room.hostId) return this.hostAuthorized(room, { hostId: peerId }, request);
+    const member = room.members && room.members[peerId];
+    const expected = member && member.keyHash ? member.keyHash : (revokedEntry && revokedEntry.keyHash ? revokedEntry.keyHash : "");
+    if (!expected) return false;
+    return constantTimeEqual(await sha256Hex(suppliedKey), expected);
+  }
+
+  async handle(request) {
     const url = new URL(request.url);
     const path = url.pathname;
+    if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: CORS });
 
-    if (request.method === "GET" && (path === "/" || path === "/api/health")) {
-      return json({
-        ok: true,
-        service: "GMODP2P Signaling",
-        version: "0.2.0",
-        mode: "normal-worker-memory",
-        storage: "none",
-        persistent: false,
-        note: "Estado temporal de prueba; no garantiza que todas las instancias compartan las salas."
-      });
-    }
-
-    if (request.method === "GET" && path === "/api/info") {
-      return json({
-        ok: true,
-        service: "GMODP2P Signaling",
-        version: "0.2.0",
-        endpoints: [
-          "POST /api/room/create",
-          "GET /api/rooms",
-          "POST /api/room/join",
-          "POST /api/signal/send",
-          "GET /api/signal/poll?token=...&peerId=...",
-          "POST /api/room/heartbeat",
-          "POST /api/room/leave"
-        ],
-        storage: "volatile-isolate-memory",
-        persistent: false
-      });
-    }
-
-    if (request.method === "POST" && path === "/api/room/create") {
+    if (path === "/api/room/create" && request.method === "POST") {
       const body = await readJson(request);
-      if (body && body.tooLarge) return error("La solicitud es demasiado grande.", 413, "body_too_large");
-      if (!body || !validToken(body.token) || !validPeerId(body.hostId) ||
-          typeof body.name !== "string" || typeof body.map !== "string") {
-        return error("Datos de sala no válidos. Revisa token, hostId, name y map.");
-      }
-      if (rooms.has(body.token)) return error("Ese token ya está en uso.", 409, "room_exists");
-      if (rooms.size >= MAX_ROOMS_PER_ISOLATE) return error("Este Worker alcanzó el límite temporal de salas.", 503, "capacity_reached");
-
+      if (body && body.tooLarge) return fail("La solicitud es demasiado grande.", 413, "body_too_large");
+      if (!body || !validToken(body.token) || !validPeer(body.hostId) ||
+          typeof body.hostKey !== "string" || body.hostKey.length < 32 ||
+          typeof body.name !== "string" || typeof body.map !== "string") return fail("Datos de sala no válidos.");
+      const existing = await this.state.storage.get("room");
+      const existingHostSeen = existing && existing.members && existing.members[existing.hostId] ? Number(existing.members[existing.hostId].lastSeen || existing.updatedAt) : Number(existing && existing.updatedAt || 0);
+      if (existing && !existing.closed && Date.now() - existingHostSeen <= ROOM_TTL_MS) return fail("Ese código de sala ya está en uso.", 409, "room_exists");
       const now = Date.now();
+      const hostName = clean(body.name, "Anfitrión", 32);
+      const bans = {};
+      if (Array.isArray(body.bannedPeerIds)) {
+        for (const id of body.bannedPeerIds.slice(0, 512)) if (validPeer(id) && id !== body.hostId) bans[id] = { peerId: id, name: "Jugador", at: now, reason: "Bloqueo guardado por el anfitrión" };
+      }
       const room = {
         token: body.token,
         hostId: body.hostId,
-        name: cleanText(body.name, "Partida de Garry's Mod", 32),
-        map: cleanText(body.map, " desconocido ".trim(), 80),
-        maxPlayers: clampNumber(body.maxPlayers, 8, 2, 16),
-        port: clampNumber(body.port, 27015, 1, 65535),
-        members: new Set([body.hostId]),
+        hostKeyHash: await sha256Hex(body.hostKey),
+        name: clean(body.name, "Partida de Garry's Mod", 48),
+        map: clean(body.map, "gm_construct", 80),
+        maxPlayers: clamp(body.maxPlayers, 8, 2, 16),
+        port: clamp(body.port, 27016, 1, 65535),
+        members: { [body.hostId]: { id: body.hostId, name: hostName, status: "connected", isHost: true, keyHash: await sha256Hex(body.hostKey), joinedAt: now, lastSeen: now } },
+        bans,
+        revoked: {},
         createdAt: now,
-        updatedAt: now
+        updatedAt: now,
+        closed: false,
+        closedAt: 0
       };
-      rooms.set(room.token, room);
+      await this.state.storage.put("room", room);
       return json({ ok: true, room: publicRoom(room) }, 201);
     }
 
-    if (request.method === "GET" && path === "/api/rooms") {
-      const list = Array.from(rooms.values())
-        .filter(room => Date.now() - room.updatedAt <= ROOM_TTL_MS)
-        .map(publicRoom)
-        .sort((a, b) => b.updatedAt - a.updatedAt);
-      return json({ ok: true, rooms: list });
+    if (path === "/api/room/join" && request.method === "POST") {
+      const body = await readJson(request);
+      if (body && body.tooLarge) return fail("La solicitud es demasiado grande.", 413, "body_too_large");
+      if (!body || !validToken(body.token) || !validPeer(body.peerId)) return fail("Token o identificador de jugador no válido.");
+      const room = await this.getRoom();
+      if (!room || room.closed) return fail("La sala no existe o está cerrada.", 404, "room_not_found");
+      if (room.bans[body.peerId]) return fail("El anfitrión te ha baneado de esta sala.", 403, "banned");
+      if (room.members[body.peerId]) return fail("Ese jugador ya pertenece a la sala.", 409, "already_joined");
+      if (Object.keys(room.members).length >= room.maxPlayers) return fail("La sala está llena.", 409, "room_full");
+      delete room.revoked[body.peerId];
+      await this.state.storage.delete("queue:" + body.peerId);
+      const now = Date.now();
+      const memberKey = newSecret();
+      const member = { id: body.peerId, name: clean(body.name, "Jugador", 32), status: "connecting", isHost: false,
+        keyHash: await sha256Hex(memberKey), joinedAt: now, lastSeen: now };
+      room.members[body.peerId] = member;
+      await this.save(room);
+      await this.enqueue(room, room.hostId, "join", { name: member.name }, body.peerId, member.name);
+      return json({ ok: true, hostId: room.hostId, room: publicRoom(room), member: publicMember(member), memberKey });
     }
 
-    if (request.method === "POST" && path === "/api/room/join") {
-      const body = await readJson(request);
-      if (body && body.tooLarge) return error("La solicitud es demasiado grande.", 413, "body_too_large");
-      if (!body || !validToken(body.token) || !validPeerId(body.peerId)) {
-        return error("Token o identificador de jugador no válido.");
-      }
-      const room = getRoom(body.token);
-      if (!room) return error("La sala no existe o ya expiró.", 404, "room_not_found");
-      if (room.members.has(body.peerId)) return error("Ese jugador ya está dentro de la sala.", 409, "already_joined");
-      if (room.members.size >= room.maxPlayers) return error("La sala está llena.", 409, "room_full");
-
-      room.members.add(body.peerId);
-      room.updatedAt = Date.now();
-      enqueueSignal(body.token, body.peerId, room.hostId, "join", {
-        name: cleanText(body.name, "Jugador", 32)
-      });
-      return json({ ok: true, hostId: room.hostId, room: publicRoom(room) });
+    if (path === "/api/room/members" && request.method === "GET") {
+      const token = url.searchParams.get("token") || "";
+      const peerId = url.searchParams.get("peerId") || "";
+      const room = await this.getRoom();
+      if (!room || !room.members[peerId] || !(await this.peerAuthorized(room, peerId, request))) return fail("El jugador no pertenece a esta sala o su clave es incorrecta.", 403, "not_room_member");
+      return json({ ok: true, room: publicRoom(room), members: Object.values(room.members).sort((a, b) => a.joinedAt - b.joinedAt).map(publicMember) });
     }
 
-    if (request.method === "POST" && path === "/api/signal/send") {
+    if (path === "/api/room/bans" && request.method === "GET") {
+      const room = await this.getRoom();
+      const hostId = url.searchParams.get("hostId") || "";
+      const hostKey = url.searchParams.get("hostKey") || "";
+      if (!room || !(await this.hostAuthorized(room, { hostId, hostKey: hostKey || bearerKey(request) }, request))) return fail("Acceso de anfitrión denegado.", 403, "host_only");
+      return json({ ok: true, bans: Object.values(room.bans) });
+    }
+
+    if (path === "/api/room/heartbeat" && request.method === "POST") {
       const body = await readJson(request);
-      if (body && body.tooLarge) return error("La solicitud es demasiado grande.", 413, "body_too_large");
-      if (!body || !validToken(body.token) || !validPeerId(body.from) ||
-          !validPeerId(body.to) || typeof body.kind !== "string") {
-        return error("Señal no válida.");
-      }
-      const room = getRoom(body.token);
-      if (!room) return error("La sala ya no está disponible.", 404, "room_not_found");
-      if (!room.members.has(body.from) || !room.members.has(body.to)) {
-        return error("El emisor o destinatario no pertenece a esta sala.", 403, "not_room_member");
-      }
-      const kind = cleanText(body.kind, "signal", 32);
-      const data = body.data === undefined ? {} : body.data;
-      if (JSON.stringify(data).length > 10 * 1024) return error("El contenido de la señal es demasiado grande.", 413, "signal_too_large");
-      enqueueSignal(body.token, body.from, body.to, kind, data);
+      const room = await this.getRoom();
+      if (!room || !(await this.hostAuthorized(room, body, request))) return fail("Sala no encontrada o clave de anfitrión incorrecta.", 403, "host_only");
+      room.members[room.hostId].lastSeen = Date.now();
+      await this.save(room);
+      return json({ ok: true, players: Object.keys(room.members).length });
+    }
+
+    if (path === "/api/room/member-heartbeat" && request.method === "POST") {
+      const body = await readJson(request);
+      const room = await this.getRoom();
+      if (!room || !body || !validPeer(body.peerId) || !room.members[body.peerId] || !(await this.peerAuthorized(room, body.peerId, request))) return fail("El jugador ya no pertenece a esta sala o su clave es incorrecta.", 403, "not_room_member");
+      room.members[body.peerId].lastSeen = Date.now();
+      await this.save(room);
       return json({ ok: true });
     }
 
-    if (request.method === "GET" && path === "/api/signal/poll") {
-      const token = url.searchParams.get("token") || "";
-      const peerId = url.searchParams.get("peerId") || "";
-      if (!validToken(token) || !validPeerId(peerId)) return error("Parámetros no válidos.");
-      const room = getRoom(token);
-      if (!room) return error("La sala ya no está disponible.", 404, "room_not_found");
-      if (!room.members.has(peerId)) return error("El jugador no pertenece a esta sala.", 403, "not_room_member");
+    if (path === "/api/room/peer-status" && request.method === "POST") {
+      const body = await readJson(request);
+      const room = await this.getRoom();
+      if (!room || !(await this.hostAuthorized(room, body, request))) return fail("Acceso de anfitrión denegado.", 403, "host_only");
+      if (!validPeer(body.peerId) || !room.members[body.peerId]) return fail("Jugador no encontrado.", 404, "peer_not_found");
+      const status = body.status === "connected" ? "connected" : "connecting";
+      const old = room.members[body.peerId].status;
+      room.members[body.peerId].status = status;
+      room.members[body.peerId].lastSeen = Date.now();
+      await this.save(room);
+      if (status === "connected" && old !== "connected") {
+        await this.broadcast(room, "member_joined", { peerId: body.peerId, name: room.members[body.peerId].name }, body.peerId, room.members[body.peerId].name, body.peerId);
+      }
+      return json({ ok: true, status });
+    }
 
-      const key = queueKey(token, peerId);
-      const queue = signalQueues.get(key) || [];
+    if (path === "/api/signal/send" && request.method === "POST") {
+      const body = await readJson(request);
+      if (body && body.tooLarge) return fail("La solicitud es demasiado grande.", 413, "body_too_large");
+      const room = await this.getRoom();
+      if (!room || room.closed) return fail("La sala ya no está disponible.", 404, "room_not_found");
+      if (!body || !validPeer(body.from) || !validPeer(body.to) || !room.members[body.from] || !room.members[body.to] || !(await this.peerAuthorized(room, body.from, request))) return fail("El emisor o destinatario no pertenece a esta sala o su clave es incorrecta.", 403, "not_room_member");
+      const kind = clean(body.kind, "signal", 32);
+      // Only the host may offer candidates; guests may only answer their own offer.
+      // System events (join/leave/kick/ban/member status) are created by the Worker.
+      if ((body.from === room.hostId && (kind !== "offer" || body.to === room.hostId)) ||
+          (body.from !== room.hostId && (kind !== "answer" || body.to !== room.hostId)))
+        return fail("Tipo de señal no permitido para este participante.", 403, "signal_role_forbidden");
+      const data = body.data === undefined ? {} : body.data;
+      if (JSON.stringify(data).length > 12 * 1024) return fail("La señal es demasiado grande.", 413, "signal_too_large");
+      await this.enqueue(room, body.to, kind, data, body.from, room.members[body.from].name);
+      await this.save(room);
+      return json({ ok: true });
+    }
+
+    if (path === "/api/signal/poll" && request.method === "GET") {
+      const peerId = url.searchParams.get("peerId") || "";
+      const room = await this.getRoom();
+      if (!room || (!room.members[peerId] && !room.revoked[peerId]) || !(await this.peerAuthorized(room, peerId, request, room.revoked[peerId]))) return fail("El jugador no pertenece a esta sala o su clave es incorrecta.", 403, "not_room_member");
+      const key = "queue:" + peerId;
+      const queue = (await this.state.storage.get(key)) || [];
       const now = Date.now();
       const messages = queue.filter(item => now - item.createdAt <= SIGNAL_TTL_MS);
-      signalQueues.delete(key);
+      await this.state.storage.delete(key);
+      if (room.revoked[peerId]) {
+        delete room.revoked[peerId];
+        await this.save(room);
+      }
       return json({ ok: true, messages });
     }
 
-    if (request.method === "POST" && path === "/api/room/heartbeat") {
+    if ((path === "/api/chat/send" || path === "/api/chat/private") && request.method === "POST") {
       const body = await readJson(request);
-      if (body && body.tooLarge) return error("La solicitud es demasiado grande.", 413, "body_too_large");
-      if (!body || !validToken(body.token) || !validPeerId(body.hostId)) return error("Datos de sala no válidos.");
-      const room = getRoom(body.token);
-      if (!room || room.hostId !== body.hostId) return error("Sala no encontrada o anfitrión incorrecto.", 404, "room_not_found");
-      room.updatedAt = Date.now();
-      return json({ ok: true, players: room.members.size });
+      const room = await this.getRoom();
+      if (!room || room.closed) return fail("La sala ya no está disponible.", 404, "room_not_found");
+      if (!body || !room.members[body.peerId] || !(await this.peerAuthorized(room, body.peerId, request))) return fail("El jugador no pertenece a esta sala o su clave es incorrecta.", 403, "not_room_member");
+      const message = clean(body.message, "", MAX_CHAT_LENGTH);
+      if (!message) return fail("El mensaje está vacío.");
+      const sender = room.members[body.peerId];
+      sender.lastSeen = Date.now();
+      const packet = { message, private: path === "/api/chat/private", timestamp: Date.now() };
+      if (path === "/api/chat/private") {
+        if (!validPeer(body.to) || !room.members[body.to] || body.to === body.peerId) return fail("Destinatario no válido.", 404, "peer_not_found");
+        await this.enqueue(room, body.to, "chat", packet, body.peerId, sender.name);
+      } else {
+        await this.broadcast(room, "chat", packet, body.peerId, sender.name, body.peerId);
+      }
+      await this.save(room);
+      return json({ ok: true, timestamp: packet.timestamp });
     }
 
-    if (request.method === "POST" && path === "/api/room/leave") {
+    if ((path === "/api/room/kick" || path === "/api/room/ban") && request.method === "POST") {
       const body = await readJson(request);
-      if (body && body.tooLarge) return error("La solicitud es demasiado grande.", 413, "body_too_large");
-      if (!body || !validToken(body.token) || !validPeerId(body.hostId)) return error("Datos de sala no válidos.");
-      const room = getRoom(body.token);
-      if (room && room.hostId === body.hostId) {
-        rooms.delete(body.token);
-        for (const memberId of room.members) signalQueues.delete(queueKey(body.token, memberId));
-      }
+      const room = await this.getRoom();
+      if (!room || !(await this.hostAuthorized(room, body, request))) return fail("Solo el anfitrión puede moderar esta sala.", 403, "host_only");
+      if (!validPeer(body.peerId) || body.peerId === room.hostId || !room.members[body.peerId]) return fail("Jugador no válido o ya desconectado.", 404, "peer_not_found");
+      const target = room.members[body.peerId];
+      const isBan = path === "/api/room/ban";
+      const reason = clean(body.reason, isBan ? "Baneado por el anfitrión" : "Expulsado por el anfitrión", 120);
+      if (isBan) room.bans[body.peerId] = { peerId: body.peerId, name: target.name, at: Date.now(), reason };
+      delete room.members[body.peerId];
+      room.revoked[body.peerId] = { expiresAt: Date.now() + SIGNAL_TTL_MS, action: isBan ? "banned" : "kicked", keyHash: target.keyHash };
+      await this.enqueue(room, body.peerId, isBan ? "banned" : "kicked", { reason, by: room.hostId }, room.hostId, room.members[room.hostId].name);
+      await this.broadcast(room, "member_left", { peerId: body.peerId, name: target.name, reason: isBan ? "ban" : "kick" }, room.hostId, room.members[room.hostId].name, body.peerId);
+      await this.save(room);
+      return json({ ok: true, action: isBan ? "banned" : "kicked", players: Object.keys(room.members).length });
+    }
+
+    if (path === "/api/room/unban" && request.method === "POST") {
+      const body = await readJson(request);
+      const room = await this.getRoom();
+      if (!room || !(await this.hostAuthorized(room, body, request))) return fail("Acceso de anfitrión denegado.", 403, "host_only");
+      if (!validPeer(body.peerId)) return fail("Identificador no válido.");
+      delete room.bans[body.peerId];
+      await this.save(room);
       return json({ ok: true });
     }
 
-    if (request.method === "POST" && path === "/api/room/peer-leave") {
+    if (path === "/api/room/leave" && request.method === "POST") {
       const body = await readJson(request);
-      if (body && body.tooLarge) return error("La solicitud es demasiado grande.", 413, "body_too_large");
-      if (!body || !validToken(body.token) || !validPeerId(body.peerId)) return error("Datos de jugador no válidos.");
-      const room = getRoom(body.token);
-      if (!room) return error("Sala no encontrada.", 404, "room_not_found");
-      if (body.peerId === room.hostId) return error("El anfitrión debe cerrar la sala.", 400, "host_must_close");
-      room.members.delete(body.peerId);
-      room.updatedAt = Date.now();
-      signalQueues.delete(queueKey(body.token, body.peerId));
-      enqueueSignal(body.token, body.peerId, room.hostId, "leave", {});
-      return json({ ok: true, players: room.members.size });
+      const room = await this.getRoom();
+      if (!room) return json({ ok: true, alreadyClosed: true });
+      if (body && body.hostId === room.hostId) {
+        if (!(await this.hostAuthorized(room, body, request))) return fail("Clave de anfitrión incorrecta.", 403, "host_only");
+        room.closed = true;
+        room.closedAt = Date.now();
+        await this.broadcast(room, "room_closed", { reason: "El anfitrión cerró la sala." }, room.hostId, room.members[room.hostId].name, room.hostId);
+        await this.save(room);
+        return json({ ok: true, closed: true });
+      }
+      if (!body || !validPeer(body.peerId) || !room.members[body.peerId] || body.peerId === room.hostId || !(await this.peerAuthorized(room, body.peerId, request))) return fail("Jugador no válido o clave incorrecta.", 404, "peer_not_found");
+      const member = room.members[body.peerId];
+      delete room.members[body.peerId];
+      room.revoked[body.peerId] = { expiresAt: Date.now() + SIGNAL_TTL_MS, action: "left", keyHash: member.keyHash };
+      await this.broadcast(room, "member_left", { peerId: body.peerId, name: member.name }, body.peerId, member.name, body.peerId);
+      await this.save(room);
+      return json({ ok: true, players: Object.keys(room.members).length });
     }
 
-    return error("Ruta no encontrada.", 404, "not_found");
+    return fail("Ruta no encontrada.", 404, "not_found");
   }
-};
+}
