@@ -9,11 +9,11 @@ Este paquete reemplaza el Worker anterior de `DarkGS0/p2p` que requería `env.DB
 
 ## Despliegue desde Cloudflare Dashboard
 
-1. Crea un Worker nuevo llamado `gmodp2p-signaling`.
+1. Usa el Worker existente llamado `p2p`; no hace falta crear otro.
 2. En **Edit code**, reemplaza el código con el contenido de `index.js`.
 3. Guarda y despliega.
 4. No crees bindings KV ni Durable Objects para esta versión.
-5. Comprueba `https://NOMBRE.SUBDOMINIO.workers.dev/api/health`.
+5. Comprueba `https://p2p.networkrelayserver.workers.dev/api/health`.
 
 Si usas GitHub + Workers Builds, sube `index.js` y `wrangler.toml` a la raíz de `DarkGS0/p2p`. El proyecto no requiere `npm install`; el comando de despliegue puede ser `npx wrangler deploy`.
 
