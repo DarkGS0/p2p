@@ -1,14 +1,15 @@
-# GMODP2P Signaling Worker 1.0.1
+# GP2P Worker 1.1.0 - Cloudflare deployment
 
-Worker `p2p` con un Durable Object SQLite por sala. No requiere KV ni D1.
+This folder contains the updated Worker required by GP2P Alpha 1.2.0.
 
-- Sala cerrada explícitamente cuando el anfitrión deja la partida.
-- Lease de heartbeat del anfitrión: 45 segundos; al vencer, la primera consulta de un participante cierra la sala y encola `room_closed` para los invitados.
-- Las salas cerradas rechazan nuevos joins, chat, señales y moderación.
-- El Worker solo coordina; no retransmite paquetes de Garry's Mod.
+Replace the corresponding files in the Cloudflare Worker repository `DarkGS0/p2p` with these files, then run:
 
-Sube estos archivos a la raíz de `DarkGS0/p2p`: `index.js`, `wrangler.toml`, `package.json`, `worker.test.mjs`.
+```sh
+npm install
+npm test
+npx wrangler deploy
+```
 
-Workers Builds: `npm install` y `npx wrangler deploy`. El nombre Wrangler es `p2p`.
+After deployment, `/api/health` must report `version: 1.1.0` and `gameTrafficRelayed: true`.
 
-Pruebas locales: `npm test`. La persistencia real SQLite debe verificarse tras el despliegue en Cloudflare.
+UDP remains the preferred path. The authenticated binary WSS relay is used only as fallback. Game packets are encrypted end-to-end by GP2P; the Worker forwards opaque encrypted bytes.

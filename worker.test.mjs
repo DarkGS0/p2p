@@ -34,12 +34,18 @@ const guestId = 'guest000000000000000000000000001';
 const hostKey = 'a'.repeat(64);
 
 let r = await call('/api/health');
-assert.equal(r.status, 200); assert.equal(r.data.persistent, true);
+assert.equal(r.status, 200); assert.equal(r.data.persistent, true); assert.equal(r.data.gameTrafficRelayed, true);
 r = await call('/api/room/create', 'POST', { token, hostId, hostKey, name: 'Host', map: 'gm_construct', maxPlayers: 8, port: 27016, bannedPeerIds: [] });
 assert.equal(r.status, 201, JSON.stringify(r.data));
 r = await call('/api/room/join', 'POST', { token, peerId: guestId, name: 'Guest' });
 assert.equal(r.status, 200, JSON.stringify(r.data));
 let memberKey = r.data.memberKey;
+r = await call('/api/info');
+assert.equal(r.data.gameTrafficRelayed, true, 'Worker advertises encrypted WebSocket game fallback');
+// The relay endpoint must reject ordinary HTTP requests instead of silently
+// treating them as signaling or exposing a packet-forwarding endpoint.
+r = await call('/api/relay?token=' + token + '&peerId=' + guestId + '&targetId=' + hostId);
+assert.equal(r.status, 426, 'relay requires a real WebSocket upgrade');
 assert.equal(typeof memberKey, 'string'); assert.ok(memberKey.length >= 40);
 r = await call('/api/room/members?token=' + token + '&peerId=' + hostId, 'GET', null, hostKey);
 assert.equal(r.status, 200); assert.equal(r.data.members.length, 2);

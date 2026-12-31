@@ -4,7 +4,7 @@
  * No KV or D1 database is used. Game packets remain peer-to-peer UDP.
  */
 
-const VERSION = "1.0.1";
+const VERSION = "1.1.0";
 const ROOM_TTL_MS = 30 * 60 * 1000;
 const HOST_IDLE_MS = 45 * 1000;
 const MEMBER_IDLE_MS = 75 * 1000;
@@ -98,7 +98,7 @@ export default {
       return json({ ok: true, service: "GMODP2P Signaling", version: VERSION,
         mode: configured ? "durable-object-per-room" : "misconfigured",
         storage: configured ? "cloudflare-durable-object-sqlite" : "unavailable",
-        persistent: configured, gameTrafficRelayed: false, hostHeartbeatLeaseSeconds: HOST_IDLE_MS / 1000 });
+        persistent: configured, gameTrafficRelayed: true, gameRelay: "websocket-binary-fallback", hostHeartbeatLeaseSeconds: HOST_IDLE_MS / 1000 });
     }
     if (request.method === "GET" && url.pathname === "/api/info") {
       return json({ ok: true, service: "GMODP2P Signaling", version: VERSION,
@@ -107,9 +107,9 @@ export default {
           "POST /api/room/heartbeat", "POST /api/room/member-heartbeat", "POST /api/room/peer-status", "POST /api/room/leave",
           "POST /api/room/kick", "POST /api/room/ban", "POST /api/room/unban",
           "GET /api/room/bans", "POST /api/signal/send", "GET /api/signal/poll",
-          "POST /api/chat/send", "POST /api/chat/private"
+          "POST /api/chat/send", "POST /api/chat/private", "GET /api/relay (WebSocket binary game fallback)"
         ], storage: env && env.ROOMS ? "durable-object-sqlite" : "unavailable", persistent: !!(env && env.ROOMS),
-        gameTrafficRelayed: false, hostHeartbeatLeaseSeconds: HOST_IDLE_MS / 1000,
+        gameTrafficRelayed: true, gameRelay: "websocket-binary-fallback", hostHeartbeatLeaseSeconds: HOST_IDLE_MS / 1000,
         note: "Solo señalización y estado de sala; el tráfico del juego no pasa por Cloudflare. La sala se cierra al expirar el heartbeat del anfitrión." });
     }
     if (request.method === "GET" && url.pathname === "/api/rooms") {
@@ -128,6 +128,9 @@ export default {
     if (!env || !env.ROOMS) return fail("Falta el binding Durable Object ROOMS.", 503, "missing_binding");
     const id = env.ROOMS.idFromName(token);
     const stub = env.ROOMS.get(id);
+    // Preserve the platform's WebSocket upgrade request; cloning it through a new
+    // Request can strip upgrade semantics in some Workers runtimes.
+    if (url.pathname === "/api/relay") return stub.fetch(request);
     return stub.fetch(new Request(request.url, request));
   }
 };
@@ -142,9 +145,107 @@ export class GMODP2PRoom {
   }
 
   fetch(request) {
+    const url = new URL(request.url);
+    if (url.pathname === "/api/relay" && request.method === "GET") {
+      const relayResult = this.serial.then(() => this.handleRelay(request));
+      this.serial = relayResult.then(() => undefined, () => undefined);
+      return relayResult;
+    }
     const result = this.serial.then(() => this.handle(request));
     this.serial = result.then(() => undefined, () => undefined);
     return result;
+  }
+
+  async handleRelay(request) {
+    const url = new URL(request.url);
+    const peerId = url.searchParams.get("peerId") || "";
+    const targetId = url.searchParams.get("targetId") || "";
+    if (!validPeer(peerId) || !validPeer(targetId) || peerId === targetId)
+      return fail("Identidad de relay no válida.", 400, "invalid_relay_peer");
+    if (request.headers.get("Upgrade") !== "websocket")
+      return fail("Se requiere WebSocket.", 426, "websocket_required");
+    const room = await this.getRoom();
+    if (!room || room.closed || !room.members[peerId] || !room.members[targetId])
+      return fail("Los dos participantes deben seguir en la sala.", 403, "relay_membership_required");
+    if (!(await this.peerAuthorized(room, peerId, request)))
+      return fail("Credencial de relay incorrecta.", 403, "relay_auth_failed");
+    const isHost = peerId === room.hostId;
+    if ((isHost && targetId === room.hostId) || (!isHost && targetId !== room.hostId))
+      return fail("Destino de relay no permitido.", 403, "relay_role_forbidden");
+    const pairTag = "relay:" + room.hostId + ":" + (isHost ? targetId : peerId);
+    const roleTag = pairTag + ":" + (isHost ? "host" : "guest");
+    const pair = new WebSocketPair();
+    const client = pair[0];
+    const server = pair[1];
+    this.state.acceptWebSocket(server, [pairTag, roleTag]);
+    server.serializeAttachment({ peerId, targetId, isHost, openedAt: Date.now() });
+    // A reconnect replaces only the previous socket for this exact peer pair/role.
+    for (const old of this.state.getWebSockets(roleTag)) {
+      if (old !== server) { try { old.close(4001, "replaced"); } catch (_) {} }
+    }
+    return new Response(null, { status: 101, webSocket: client });
+  }
+
+  webSocketMessage(ws, message) {
+    if (!(message instanceof ArrayBuffer) && !ArrayBuffer.isView(message)) {
+      try { ws.close(1003, "binary only"); } catch (_) {}
+      return;
+    }
+    const bytes = message instanceof ArrayBuffer ? message.byteLength : message.byteLength;
+    if (bytes < 30 || bytes > 2048) {
+      try { ws.close(1009, "invalid packet size"); } catch (_) {}
+      return;
+    }
+    const attachment = ws.deserializeAttachment ? ws.deserializeAttachment() : null;
+    if (!attachment || !validPeer(attachment.peerId) || !validPeer(attachment.targetId)) {
+      try { ws.close(1008, "invalid relay session"); } catch (_) {} return;
+    }
+    const pairTag = "relay:" + (attachment.isHost ? attachment.peerId : attachment.targetId) + ":" + (attachment.isHost ? attachment.targetId : attachment.peerId);
+    const now = Date.now();
+    if (!this._relayRates) this._relayRates = new WeakMap();
+    let rate = this._relayRates.get(ws);
+    if (!rate || now - rate.started >= 1000) rate = { started: now, packets: 0, bytes: 0 };
+    rate.packets++;
+    rate.bytes += bytes;
+    this._relayRates.set(ws, rate);
+    if (rate.packets > 120 || rate.bytes > 96 * 1024) {
+      try { ws.close(1013, "relay rate limit"); } catch (_) {} return;
+    }
+    for (const other of this.state.getWebSockets(pairTag)) {
+      if (other === ws || other.readyState !== 1) continue;
+      try { other.send(message); } catch (_) { try { other.close(1011, "relay send failed"); } catch (_) {} }
+    }
+  }
+
+  webSocketClose(ws) {
+    try { ws.close(1000, "closed"); } catch (_) {}
+  }
+  webSocketError(ws) {
+    try { ws.close(1011, "relay error"); } catch (_) {}
+  }
+
+  closePeerRelays(room, peerId) {
+    if (!room || !peerId || typeof this.state.getWebSockets !== "function") return;
+    const ids = Object.keys(room.members || {});
+    for (const guestId of ids) {
+      if (guestId === room.hostId) continue;
+      if (peerId !== room.hostId && peerId !== guestId) continue;
+      const tag = "relay:" + room.hostId + ":" + guestId;
+      for (const ws of this.state.getWebSockets(tag)) {
+        try { ws.close(1008, "room membership ended"); } catch (_) {}
+      }
+    }
+  }
+
+  closeAllRelays(room) {
+    if (!room || typeof this.state.getWebSockets !== "function") return;
+    for (const guestId of Object.keys(room.members || {})) {
+      if (guestId === room.hostId) continue;
+      const tag = "relay:" + room.hostId + ":" + guestId;
+      for (const ws of this.state.getWebSockets(tag)) {
+        try { ws.close(1001, "room closed"); } catch (_) {}
+      }
+    }
   }
 
   async getRoom() {
@@ -159,6 +260,7 @@ export class GMODP2PRoom {
       const host = room.members && room.members[room.hostId];
       room.closed = true;
       room.closedAt = now;
+      this.closeAllRelays(room);
       await this.broadcast(room, "room_closed", { reason: "El anfitrión se desconectó o cerró Garry's Mod." }, room.hostId, host ? host.name : "GMODP2P", room.hostId);
       await this.save(room);
       return room;
@@ -168,6 +270,7 @@ export class GMODP2PRoom {
       for (const [peerId, member] of Object.entries(room.members)) {
         if (peerId === room.hostId) continue;
         if (now - Number(member.lastSeen || member.joinedAt || 0) <= MEMBER_IDLE_MS) continue;
+        this.closePeerRelays(room, peerId);
         delete room.members[peerId];
         room.revoked[peerId] = { expiresAt: now + SIGNAL_TTL_MS, action: "disconnected", keyHash: member.keyHash };
         await this.broadcast(room, "member_left", { peerId, name: member.name, reason: "timeout" }, peerId, member.name, peerId);
@@ -391,6 +494,7 @@ export class GMODP2PRoom {
       if (!room || room.closed || !(await this.hostAuthorized(room, body, request))) return fail("La sala está cerrada o solo el anfitrión puede moderar.", 403, "host_only");
       if (!validPeer(body.peerId) || body.peerId === room.hostId || !room.members[body.peerId]) return fail("Jugador no válido o ya desconectado.", 404, "peer_not_found");
       const target = room.members[body.peerId];
+      this.closePeerRelays(room, body.peerId);
       const isBan = path === "/api/room/ban";
       const reason = clean(body.reason, isBan ? "Baneado por el anfitrión" : "Expulsado por el anfitrión", 120);
       if (isBan) room.bans[body.peerId] = { peerId: body.peerId, name: target.name, at: Date.now(), reason };
@@ -421,12 +525,14 @@ export class GMODP2PRoom {
         if (room.closed) return json({ ok: true, alreadyClosed: true });
         room.closed = true;
         room.closedAt = Date.now();
+        this.closeAllRelays(room);
         await this.broadcast(room, "room_closed", { reason: "El anfitrión cerró la sala." }, room.hostId, room.members[room.hostId].name, room.hostId);
         await this.save(room);
         return json({ ok: true, closed: true });
       }
       if (!body || !validPeer(body.peerId) || !room.members[body.peerId] || body.peerId === room.hostId || !(await this.peerAuthorized(room, body.peerId, request))) return fail("Jugador no válido o clave incorrecta.", 404, "peer_not_found");
       const member = room.members[body.peerId];
+      this.closePeerRelays(room, body.peerId);
       delete room.members[body.peerId];
       room.revoked[body.peerId] = { expiresAt: Date.now() + SIGNAL_TTL_MS, action: "left", keyHash: member.keyHash };
       await this.broadcast(room, "member_left", { peerId: body.peerId, name: member.name }, body.peerId, member.name, body.peerId);
