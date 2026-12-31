@@ -1,16 +1,17 @@
 /*
  * GMODP2P signaling Worker, deployed as Worker "p2p".
  * One Durable Object per room provides persistent, serialized room state.
- * No KV or D1 database is used. Game packets remain peer-to-peer UDP.
+ * No KV or D1 database is used. Direct UDP is preferred; encrypted game datagrams use the binary WebSocket relay only as fallback.
  */
 
-const VERSION = "1.1.0";
+const VERSION = "1.1.2";
 const ROOM_TTL_MS = 30 * 60 * 1000;
 const HOST_IDLE_MS = 45 * 1000;
 const MEMBER_IDLE_MS = 75 * 1000;
 const CLOSED_GRACE_MS = 2 * 60 * 1000;
 const SIGNAL_TTL_MS = 5 * 60 * 1000;
 const MAX_BODY_BYTES = 32 * 1024;
+const JOIN_ATTEMPTS_PER_MINUTE = 20;
 const MAX_SIGNALS_PER_PEER = 128;
 const MAX_CHAT_LENGTH = 700;
 const TOKEN_RE = /^[A-Z2-9]{4}-[A-Z2-9]{4}-[A-Z2-9]{4}$/;
@@ -47,9 +48,30 @@ function clamp(value, fallback, min, max) {
 async function readJson(request) {
   const length = Number(request.headers.get("content-length") || 0);
   if (length > MAX_BODY_BYTES) return { tooLarge: true };
-  const raw = await request.text();
-  if (raw.length > MAX_BODY_BYTES) return { tooLarge: true };
-  try { return JSON.parse(raw); } catch (_) { return null; }
+  if (!request.body) return null;
+  const reader = request.body.getReader();
+  const chunks = [];
+  let total = 0;
+  try {
+    while (true) {
+      const part = await reader.read();
+      if (part.done) break;
+      total += part.value.byteLength;
+      if (total > MAX_BODY_BYTES) {
+        // Do not await cancellation: the request may have a tee'd body clone,
+        // and cancellation can wait for the other branch to finish reading.
+        try { const cancelled = reader.cancel(); if (cancelled && cancelled.catch) cancelled.catch(() => {}); } catch (_) {}
+        return { tooLarge: true };
+      }
+      chunks.push(part.value);
+    }
+  } finally {
+    try { reader.releaseLock(); } catch (_) {}
+  }
+  const bytes = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.byteLength; }
+  try { return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)); } catch (_) { return null; }
 }
 async function sha256Hex(text) {
   const bytes = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
@@ -93,6 +115,18 @@ export default {
   async fetch(request, env) {
     if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: CORS });
     const url = new URL(request.url);
+    // Edge rate limits are checked before JSON parsing or Durable Object work.
+    // The bindings are configured in wrangler.toml and remain effective on workers.dev.
+    const clientIp = request.headers.get("CF-Connecting-IP") || "unknown";
+    let rateBinding = null;
+    if (url.pathname === "/api/room/create" && request.method === "POST") rateBinding = env && env.ROOM_CREATE_LIMIT;
+    else if (url.pathname === "/api/room/join" && request.method === "POST") rateBinding = env && env.ROOM_JOIN_LIMIT;
+    else if (url.pathname === "/api/relay" && request.method === "GET" && request.headers.get("Upgrade") === "websocket") rateBinding = env && env.RELAY_UPGRADE_LIMIT;
+    if (rateBinding && typeof rateBinding.limit === "function") {
+      const rateResult = await rateBinding.limit({ key: clientIp });
+      if (!rateResult || rateResult.success !== true)
+        return json({ ok: false, error: "Demasiadas solicitudes. Inténtalo más tarde.", code: "edge_rate_limited" }, 429);
+    }
     if (request.method === "GET" && (url.pathname === "/" || url.pathname === "/api/health")) {
       const configured = !!(env && env.ROOMS);
       return json({ ok: true, service: "GMODP2P Signaling", version: VERSION,
@@ -103,14 +137,14 @@ export default {
     if (request.method === "GET" && url.pathname === "/api/info") {
       return json({ ok: true, service: "GMODP2P Signaling", version: VERSION,
         endpoints: [
-          "POST /api/room/create", "POST /api/room/join", "GET /api/room/members",
+          "POST /api/room/create", "POST /api/room/rename", "POST /api/room/join", "GET /api/room/members",
           "POST /api/room/heartbeat", "POST /api/room/member-heartbeat", "POST /api/room/peer-status", "POST /api/room/leave",
           "POST /api/room/kick", "POST /api/room/ban", "POST /api/room/unban",
           "GET /api/room/bans", "POST /api/signal/send", "GET /api/signal/poll",
           "POST /api/chat/send", "POST /api/chat/private", "GET /api/relay (WebSocket binary game fallback)"
         ], storage: env && env.ROOMS ? "durable-object-sqlite" : "unavailable", persistent: !!(env && env.ROOMS),
         gameTrafficRelayed: true, gameRelay: "websocket-binary-fallback", hostHeartbeatLeaseSeconds: HOST_IDLE_MS / 1000,
-        note: "Solo señalización y estado de sala; el tráfico del juego no pasa por Cloudflare. La sala se cierra al expirar el heartbeat del anfitrión." });
+        note: "UDP directo es la ruta principal. Si no está disponible, /api/relay transporta datagramas binarios cifrados mediante WebSocket seguro. Hay límites de solicitudes en el borde, control de intentos de unión por IP y límites de tamaño y velocidad en el relay." });
     }
     if (request.method === "GET" && url.pathname === "/api/rooms") {
       // No public browser is used by the launcher; room tokens are private invitations.
@@ -321,6 +355,40 @@ export class GMODP2PRoom {
     return constantTimeEqual(await sha256Hex(suppliedKey), expected);
   }
 
+  async loadJoinGuard(ipHash) {
+    const now = Date.now();
+    const all = (await this.state.storage.get("joinGuard")) || {};
+    const item = all[ipHash] || { attempts: [], blockedUntil: 0, lastAt: now };
+    item.attempts = (item.attempts || []).filter(t => now - t < 60 * 1000);
+    item.lastAt = now;
+    if (item.blockedUntil && item.blockedUntil <= now) item.blockedUntil = 0;
+    return { all, item, now };
+  }
+
+  async saveJoinGuard(ipHash, state) {
+    state.all[ipHash] = state.item;
+    const keys = Object.keys(state.all);
+    if (keys.length > 256) {
+      keys.sort((a, b) => Number(state.all[a].lastAt || 0) - Number(state.all[b].lastAt || 0));
+      for (const key of keys.slice(0, keys.length - 256)) delete state.all[key];
+    }
+    await this.state.storage.put("joinGuard", state.all);
+  }
+
+  async guardJoinAttempt(ipHash) {
+    const state = await this.loadJoinGuard(ipHash);
+    if (state.item.blockedUntil > state.now) return { limited: true, retryAfter: Math.ceil((state.item.blockedUntil - state.now) / 1000) };
+    if (state.item.attempts.length >= JOIN_ATTEMPTS_PER_MINUTE) {
+      state.item.blockedUntil = state.now + 60 * 1000;
+      await this.saveJoinGuard(ipHash, state);
+      return { limited: true, retryAfter: 60 };
+    }
+    state.item.attempts.push(state.now);
+    await this.saveJoinGuard(ipHash, state);
+    return { limited: false };
+  }
+
+
   async handle(request) {
     const url = new URL(request.url);
     const path = url.pathname;
@@ -336,7 +404,7 @@ export class GMODP2PRoom {
       const existingHostSeen = existing && existing.members && existing.members[existing.hostId] ? Number(existing.members[existing.hostId].lastSeen || existing.updatedAt) : Number(existing && existing.updatedAt || 0);
       if (existing && !existing.closed && Date.now() - existingHostSeen <= ROOM_TTL_MS) return fail("Ese código de sala ya está en uso.", 409, "room_exists");
       const now = Date.now();
-      const hostName = clean(body.name, "Anfitrión", 32);
+      const hostName = clean(body.hostName || body.name, "Anfitrión", 32);
       const bans = {};
       if (Array.isArray(body.bannedPeerIds)) {
         for (const id of body.bannedPeerIds.slice(0, 512)) if (validPeer(id) && id !== body.hostId) bans[id] = { peerId: id, name: "Jugador", at: now, reason: "Bloqueo guardado por el anfitrión" };
@@ -361,12 +429,31 @@ export class GMODP2PRoom {
       return json({ ok: true, room: publicRoom(room) }, 201);
     }
 
+
+    if (path === "/api/room/rename" && request.method === "POST") {
+      const body = await readJson(request);
+      if (body && body.tooLarge) return fail("La solicitud es demasiado grande.", 413, "body_too_large");
+      const room = await this.getRoom();
+      if (!room || room.closed || !(await this.hostAuthorized(room, body, request)))
+        return fail("Solo el anfitrión puede cambiar el nombre de la sala.", 403, "host_only");
+      if (!body || typeof body.name !== "string" || !body.name.trim()) return fail("El nombre del servidor no puede estar vacío.");
+      room.name = clean(body.name, room.name, 48);
+      await this.save(room);
+      const host = room.members[room.hostId];
+      await this.broadcast(room, "room_renamed", { name: room.name }, room.hostId, host ? host.name : "Host", room.hostId);
+      return json({ ok: true, name: room.name, room: publicRoom(room) });
+    }
+
     if (path === "/api/room/join" && request.method === "POST") {
       const body = await readJson(request);
       if (body && body.tooLarge) return fail("La solicitud es demasiado grande.", 413, "body_too_large");
       if (!body || !validToken(body.token) || !validPeer(body.peerId)) return fail("Token o identificador de jugador no válido.");
       const room = await this.getRoom();
       if (!room || room.closed) return fail("La sala no existe o está cerrada.", 404, "room_not_found");
+      const clientIp = request.headers.get("CF-Connecting-IP") || "unknown";
+      const ipHash = await sha256Hex(clientIp);
+      const joinGuard = await this.guardJoinAttempt(ipHash);
+      if (joinGuard.limited) return json({ ok: false, error: "Demasiados intentos. Inténtalo más tarde.", code: "join_rate_limited", retryAfter: joinGuard.retryAfter }, 429);
       if (room.bans[body.peerId]) return fail("El anfitrión te ha baneado de esta sala.", 403, "banned");
       if (room.members[body.peerId]) return fail("Ese jugador ya pertenece a la sala.", 409, "already_joined");
       if (Object.keys(room.members).length >= room.maxPlayers) return fail("La sala está llena.", 409, "room_full");

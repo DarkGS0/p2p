@@ -21,8 +21,9 @@ class FakeNamespace {
 }
 const env = { ROOMS: new FakeNamespace() };
 const base = 'https://p2p.test';
-async function call(path, method='GET', body=null, authKey='') {
+async function call(path, method='GET', body=null, authKey='', clientIp='203.0.113.10') {
   const headers = body ? { 'content-type': 'application/json' } : {};
+  headers['CF-Connecting-IP'] = clientIp;
   if (authKey) headers.Authorization = 'Bearer ' + authKey;
   const req = new Request(base + path, { method, headers, body: body ? JSON.stringify(body) : undefined });
   const res = await worker.fetch(req, env);
@@ -35,18 +36,110 @@ const hostKey = 'a'.repeat(64);
 
 let r = await call('/api/health');
 assert.equal(r.status, 200); assert.equal(r.data.persistent, true); assert.equal(r.data.gameTrafficRelayed, true);
-r = await call('/api/room/create', 'POST', { token, hostId, hostKey, name: 'Host', map: 'gm_construct', maxPlayers: 8, port: 27016, bannedPeerIds: [] });
+// The Worker checks the configured edge rate-limit binding before parsing/dispatch.
+let edgeCount = 0;
+const limitedEnv = Object.assign({}, env, { ROOM_CREATE_LIMIT: { async limit(args) { edgeCount++; assert.equal(typeof args.key, 'string'); return { success: false }; } } });
+const edgeLimitedResponse = await worker.fetch(new Request(base + '/api/room/create', { method: 'POST', headers: { 'content-type': 'application/json', 'cf-connecting-ip': '203.0.113.8' }, body: JSON.stringify({ token: 'EDGE-LIMIT-1234' }) }), limitedEnv);
+assert.equal(edgeLimitedResponse.status, 429, 'edge rate limit must reject create requests before room allocation');
+assert.equal(edgeCount, 1, 'room create must consult edge limiter exactly once');
+r = await call('/api/room/create', 'POST', { token, hostId, hostKey, name: 'Test server', hostName: 'Host', map: 'gm_construct', maxPlayers: 8, port: 27016, bannedPeerIds: [] });
 assert.equal(r.status, 201, JSON.stringify(r.data));
 r = await call('/api/room/join', 'POST', { token, peerId: guestId, name: 'Guest' });
 assert.equal(r.status, 200, JSON.stringify(r.data));
 let memberKey = r.data.memberKey;
+// Only the authenticated host may rename a room; the guest receives the update.
+r = await call('/api/room/rename', 'POST', { token, hostId, hostKey, name: 'My Custom Server' }, hostKey);
+assert.equal(r.status, 200); assert.equal(r.data.name, 'My Custom Server');
+r = await call('/api/room/rename', 'POST', { token, hostId: guestId, name: 'Guest Rename Attempt' }, memberKey);
+assert.equal(r.status, 403, 'guest cannot rename the room');
+r = await call('/api/room/members?token=' + token + '&peerId=' + guestId, 'GET', null, memberKey);
+assert.equal(r.data.members.find(x => x.id === hostId).name, 'Host', 'room title and host display name are independent');
+assert.equal(r.data.room.name, 'My Custom Server', 'room rename is persisted for room members');
+r = await call('/api/signal/poll?token=' + token + '&peerId=' + guestId, 'GET', null, memberKey);
+assert.ok(r.data.messages.some(x => x.kind === 'room_renamed' && x.data.name === 'My Custom Server'), 'guest receives room_renamed event');
 r = await call('/api/info');
 assert.equal(r.data.gameTrafficRelayed, true, 'Worker advertises encrypted WebSocket game fallback');
+assert.match(r.data.note, /UDP directo es la ruta principal/i, 'API info must describe UDP-first transport');
+assert.match(r.data.note, /datagramas binarios cifrados/i, 'API info must disclose the WSS game relay fallback');
+assert.ok(r.data.endpoints.includes('POST /api/room/rename'), 'API info lists authenticated room rename');
 // The relay endpoint must reject ordinary HTTP requests instead of silently
 // treating them as signaling or exposing a packet-forwarding endpoint.
 r = await call('/api/relay?token=' + token + '&peerId=' + guestId + '&targetId=' + hostId);
 assert.equal(r.status, 426, 'relay requires a real WebSocket upgrade');
 assert.equal(typeof memberKey, 'string'); assert.ok(memberKey.length >= 40);
+
+// Exercise the Durable Object's authenticated host<->guest binary relay path.
+// This tests application routing/authorization with a WebSocketPair test double;
+// Cloudflare's live WebSocket runtime still requires an end-to-end deployment test.
+class FakeRelaySocket {
+  constructor() { this.readyState = 1; this.tags = []; this.attachment = null; this.sent = []; }
+  serializeAttachment(value) { this.attachment = structuredClone(value); }
+  deserializeAttachment() { return this.attachment; }
+  send(value) {
+    if (typeof value === 'string') this.sent.push(value);
+    else if (value instanceof ArrayBuffer) this.sent.push(new Uint8Array(value));
+    else this.sent.push(new Uint8Array(value.buffer, value.byteOffset, value.byteLength));
+  }
+  close() { this.readyState = 3; }
+}
+const previousPair = globalThis.WebSocketPair;
+const previousResponse = globalThis.Response;
+globalThis.WebSocketPair = class {
+  constructor() { this[0] = new FakeRelaySocket(); this[1] = new FakeRelaySocket(); }
+};
+class RelayTestResponse {
+  constructor(body, init) { this.status = init && init.status || 200; this.webSocket = init && init.webSocket || null; this.headers = init && init.headers || {}; }
+}
+globalThis.Response = RelayTestResponse;
+try {
+  const relayState = {
+    storage: new FakeStorage(), sockets: [],
+    acceptWebSocket(ws, tags) { ws.tags = tags.slice(); this.sockets.push(ws); },
+    getWebSockets(tag) { return this.sockets.filter(ws => ws.readyState === 1 && ws.tags.indexOf(tag) >= 0); }
+  };
+  const relayRoom = new GMODP2PRoom(relayState, {});
+  const hash = async value => {
+    const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(value));
+    return Array.from(new Uint8Array(digest)).map(x => x.toString(16).padStart(2, '0')).join('');
+  };
+  await relayState.storage.put('room', {
+    token, hostId, hostKeyHash: await hash(hostKey), closed: false, closedAt: 0, updatedAt: Date.now(),
+    members: {
+      [hostId]: { id: hostId, keyHash: await hash(hostKey), lastSeen: Date.now() },
+      [guestId]: { id: guestId, keyHash: await hash(memberKey), lastSeen: Date.now() }
+    }, revoked: {}
+  });
+  const hostRelayRequest = new Request(base + '/api/relay?token=' + token + '&peerId=' + hostId + '&targetId=' + guestId,
+    { headers: { Upgrade: 'websocket', Authorization: 'Bearer ' + hostKey } });
+  const hostRelay = await relayRoom.handleRelay(hostRelayRequest);
+  assert.equal(hostRelay.status, 101, 'authorized host relay should upgrade');
+  const hostSocket = relayState.sockets[0];
+  const guestRelayRequest = new Request(base + '/api/relay?token=' + token + '&peerId=' + guestId + '&targetId=' + hostId,
+    { headers: { Upgrade: 'websocket', Authorization: 'Bearer ' + memberKey } });
+  const guestRelay = await relayRoom.handleRelay(guestRelayRequest);
+  assert.equal(guestRelay.status, 101, 'authorized guest relay should upgrade');
+  const guestSocket = relayState.sockets[1];
+  const frame = Uint8Array.from({ length: 64 }, (_, i) => (i * 17) & 255);
+  relayRoom.webSocketMessage(hostSocket, frame);
+  const forwarded = guestSocket.sent.filter(x => typeof x !== 'string');
+  assert.equal(forwarded.length, 1, 'host binary frame should reach paired guest socket');
+  assert.deepEqual(Array.from(forwarded[0]), Array.from(frame), 'relay must preserve binary game packet bytes');
+  // Reverse direction is equally important: guest-to-host game and probe frames
+  // must cross the same per-peer relay without rewriting their bytes.
+  const reverseFrame = Uint8Array.from({ length: 73 }, (_, i) => (255 - i * 11) & 255);
+  relayRoom.webSocketMessage(guestSocket, reverseFrame);
+  const reverseForwarded = hostSocket.sent.filter(x => typeof x !== 'string');
+  assert.equal(reverseForwarded.length, 1, 'guest binary frame should reach the paired host socket');
+  assert.deepEqual(Array.from(reverseForwarded[0]), Array.from(reverseFrame), 'reverse relay direction must preserve bytes exactly');
+  globalThis.Response = previousResponse;
+  const badRelayRequest = new Request(base + '/api/relay?token=' + token + '&peerId=' + guestId + '&targetId=' + hostId,
+    { headers: { Upgrade: 'websocket', Authorization: 'Bearer ' + 'z'.repeat(64) } });
+  const badRelay = await relayRoom.handleRelay(badRelayRequest);
+  assert.equal(badRelay.status, 403, 'relay must reject an invalid peer bearer key');
+} finally {
+  globalThis.WebSocketPair = previousPair;
+  globalThis.Response = previousResponse;
+}
 r = await call('/api/room/members?token=' + token + '&peerId=' + hostId, 'GET', null, hostKey);
 assert.equal(r.status, 200); assert.equal(r.data.members.length, 2);
 assert.equal(JSON.stringify(r.data.members).includes(memberKey), false, 'member secret must not be exposed in roster');
@@ -126,6 +219,44 @@ assert.ok(r.data.messages.some(x => x.kind === 'member_left' && x.data.reason ==
 r = await call('/api/signal/poll?token=' + staleToken + '&peerId=' + staleGuest, 'GET', null, staleMemberKey);
 assert.equal(r.status, 200, 'expired member should receive revocation notice with the original key');
 
+// Rooms do not require a separate password. The unguessable invitation token and
+// authenticated member/host keys continue to control admission and room actions.
+const noPasswordToken = 'ABCD-EFGH-JKLM';
+const noPasswordHost = 'openhost0000000000000000000000001';
+const noPasswordGuest = 'openguest000000000000000000000001';
+r = await call('/api/room/create', 'POST', { token: noPasswordToken, hostId: noPasswordHost, hostKey,
+  name: 'Open room', hostName: 'Owner', map: 'gm_construct', maxPlayers: 4, port: 27016, bannedPeerIds: [] });
+assert.equal(r.status, 201, 'room creation must not require a room password');
+assert.equal(Object.prototype.hasOwnProperty.call(r.data.room, 'passwordProtected'), false, 'room metadata has no password flag');
+r = await call('/api/room/join', 'POST', { token: noPasswordToken, peerId: noPasswordGuest, name: 'Guest' });
+assert.equal(r.status, 200, 'guest joins with invitation token and no separate password');
+const noPasswordRoom = await env.ROOMS.objects.get(noPasswordToken).state.storage.get('room');
+assert.equal(Object.prototype.hasOwnProperty.call(noPasswordRoom, 'passwordHash'), false, 'room storage does not persist room passwords');
+assert.equal(Object.prototype.hasOwnProperty.call(noPasswordRoom, 'passwordSalt'), false, 'room storage does not persist password salts');
+
+// Per-room/IP join request throttling stops repeated join attempts without asking for a password.
+const joinLimitToken = 'QRST-UVWX-2345';
+const joinLimitHost = 'joinlimithost0000000000000000001';
+const joinLimitGuest = 'joinlimitguest00000000000000000001';
+r = await call('/api/room/create', 'POST', { token: joinLimitToken, hostId: joinLimitHost, hostKey,
+  name: 'Join limit', map: 'gm_construct', maxPlayers: 8, port: 27016, bannedPeerIds: [] });
+assert.equal(r.status, 201);
+r = await call('/api/room/join', 'POST', { token: joinLimitToken, peerId: joinLimitGuest, name: 'Join once' }, '', '203.0.113.77');
+assert.equal(r.status, 200);
+for (let i = 0; i < 19; i++) {
+  r = await call('/api/room/join', 'POST', { token: joinLimitToken, peerId: joinLimitGuest, name: 'Repeat' }, '', '203.0.113.77');
+}
+assert.equal(r.status, 409, 'duplicate member attempts are rejected while the request budget is available');
+r = await call('/api/room/join', 'POST', { token: joinLimitToken, peerId: joinLimitGuest, name: 'Too many' }, '', '203.0.113.77');
+assert.equal(r.status, 429, 'more than 20 join attempts in one minute from the same IP are throttled');
+assert.equal(r.data.code, 'join_rate_limited');
+
+// Requests larger than the documented JSON body cap are rejected before parsing.
+const oversizedBody = 'x'.repeat(33 * 1024);
+const oversizedReq = new Request(base + '/api/room/create', { method: 'POST', headers: { 'content-type': 'application/json', 'cf-connecting-ip': '203.0.113.99' }, body: oversizedBody });
+const oversizedResponse = await worker.fetch(oversizedReq, env);
+assert.equal(oversizedResponse.status, 413, 'JSON bodies over 32 KiB must be rejected at the Worker edge');
+
 // Concurrent joins are serialized so the configured room capacity cannot be exceeded.
 const raceToken = 'ZXCV-ASDF-5678';
 const raceHost = 'racehost000000000000000000000001';
@@ -166,4 +297,4 @@ const lateGuest = 'latejoin0000000000000000000000001';
 r = await call('/api/room/join', 'POST', { token: hostLostToken, peerId: lateGuest, name: 'Late Guest' });
 assert.equal(r.status, 404, 'closed room token must not accept new players');
 
-console.log('PASS: Durable Object storage survives instance recreation; serialized capacity; per-peer bearer authorization; private keys never exposed in roster; role-limited signaling/chat/heartbeat; host-only moderation; kick/ban/unban; rejoin after kick; stale-member cleanup; explicit room close; automatic room closure after host/game heartbeat expiry.');
+console.log('PASS: Durable Object storage survives instance recreation; serialized capacity; per-peer bearer authorization; private keys never exposed in roster; role-limited signaling/chat/heartbeat; host-only moderation; kick/ban/unban; rejoin after kick; stale-member cleanup; explicit room close; automatic room closure after host/game heartbeat expiry; password-free invitation-token admission, per-IP join-attempt throttling, bounded JSON body parser, edge rate-limit bindings; authenticated binary WSS relay pairing and byte-preserving bidirectional forwarding; host-only live room rename and guest notification.');

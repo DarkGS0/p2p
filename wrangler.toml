@@ -10,3 +10,25 @@ class_name = "GMODP2PRoom"
 [[migrations]]
 tag = "v1"
 new_sqlite_classes = ["GMODP2PRoom"]
+
+# Cloudflare Workers Rate Limiting API. Namespace IDs must be unique in this account.
+[[ratelimits]]
+name = "ROOM_CREATE_LIMIT"
+namespace_id = "131201"
+[ratelimits.simple]
+limit = 10
+period = 60
+
+[[ratelimits]]
+name = "ROOM_JOIN_LIMIT"
+namespace_id = "131202"
+[ratelimits.simple]
+limit = 30
+period = 60
+
+[[ratelimits]]
+name = "RELAY_UPGRADE_LIMIT"
+namespace_id = "131203"
+[ratelimits.simple]
+limit = 40
+period = 60
