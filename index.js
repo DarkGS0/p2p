@@ -4,8 +4,9 @@
  * No KV or D1 database is used. Game packets remain peer-to-peer UDP.
  */
 
-const VERSION = "1.0.0";
+const VERSION = "1.0.1";
 const ROOM_TTL_MS = 30 * 60 * 1000;
+const HOST_IDLE_MS = 45 * 1000;
 const MEMBER_IDLE_MS = 75 * 1000;
 const CLOSED_GRACE_MS = 2 * 60 * 1000;
 const SIGNAL_TTL_MS = 5 * 60 * 1000;
@@ -97,7 +98,7 @@ export default {
       return json({ ok: true, service: "GMODP2P Signaling", version: VERSION,
         mode: configured ? "durable-object-per-room" : "misconfigured",
         storage: configured ? "cloudflare-durable-object-sqlite" : "unavailable",
-        persistent: configured, gameTrafficRelayed: false });
+        persistent: configured, gameTrafficRelayed: false, hostHeartbeatLeaseSeconds: HOST_IDLE_MS / 1000 });
     }
     if (request.method === "GET" && url.pathname === "/api/info") {
       return json({ ok: true, service: "GMODP2P Signaling", version: VERSION,
@@ -108,7 +109,8 @@ export default {
           "GET /api/room/bans", "POST /api/signal/send", "GET /api/signal/poll",
           "POST /api/chat/send", "POST /api/chat/private"
         ], storage: env && env.ROOMS ? "durable-object-sqlite" : "unavailable", persistent: !!(env && env.ROOMS),
-        gameTrafficRelayed: false, note: "Solo señalización y estado de sala; el tráfico del juego no pasa por Cloudflare." });
+        gameTrafficRelayed: false, hostHeartbeatLeaseSeconds: HOST_IDLE_MS / 1000,
+        note: "Solo señalización y estado de sala; el tráfico del juego no pasa por Cloudflare. La sala se cierra al expirar el heartbeat del anfitrión." });
     }
     if (request.method === "GET" && url.pathname === "/api/rooms") {
       // No public browser is used by the launcher; room tokens are private invitations.
@@ -151,7 +153,16 @@ export class GMODP2PRoom {
     const now = Date.now();
     if (room.closed && now - room.closedAt > CLOSED_GRACE_MS) return null;
     const hostLastSeen = room.members && room.members[room.hostId] ? Number(room.members[room.hostId].lastSeen || room.updatedAt) : Number(room.updatedAt || 0);
-    if (!room.closed && now - hostLastSeen > ROOM_TTL_MS) return null;
+    // A room is bound to the host's live game process. If its heartbeat stops,
+    // close it after a short lease and notify guests on their next poll.
+    if (!room.closed && now - hostLastSeen > HOST_IDLE_MS) {
+      const host = room.members && room.members[room.hostId];
+      room.closed = true;
+      room.closedAt = now;
+      await this.broadcast(room, "room_closed", { reason: "El anfitrión se desconectó o cerró Garry's Mod." }, room.hostId, host ? host.name : "GMODP2P", room.hostId);
+      await this.save(room);
+      return room;
+    }
     if (!room.closed) {
       let changed = false;
       for (const [peerId, member] of Object.entries(room.members)) {
@@ -287,7 +298,7 @@ export class GMODP2PRoom {
     if (path === "/api/room/heartbeat" && request.method === "POST") {
       const body = await readJson(request);
       const room = await this.getRoom();
-      if (!room || !(await this.hostAuthorized(room, body, request))) return fail("Sala no encontrada o clave de anfitrión incorrecta.", 403, "host_only");
+      if (!room || room.closed || !(await this.hostAuthorized(room, body, request))) return fail("Sala cerrada, no encontrada o clave de anfitrión incorrecta.", 403, "host_only");
       room.members[room.hostId].lastSeen = Date.now();
       await this.save(room);
       return json({ ok: true, players: Object.keys(room.members).length });
@@ -296,7 +307,8 @@ export class GMODP2PRoom {
     if (path === "/api/room/member-heartbeat" && request.method === "POST") {
       const body = await readJson(request);
       const room = await this.getRoom();
-      if (!room || !body || !validPeer(body.peerId) || !room.members[body.peerId] || !(await this.peerAuthorized(room, body.peerId, request))) return fail("El jugador ya no pertenece a esta sala o su clave es incorrecta.", 403, "not_room_member");
+      if (!room || room.closed) return fail("La sala está cerrada porque terminó la partida del anfitrión.", 410, "room_closed");
+      if (!body || !validPeer(body.peerId) || !room.members[body.peerId] || !(await this.peerAuthorized(room, body.peerId, request))) return fail("El jugador ya no pertenece a esta sala o su clave es incorrecta.", 403, "not_room_member");
       room.members[body.peerId].lastSeen = Date.now();
       await this.save(room);
       return json({ ok: true });
@@ -305,7 +317,7 @@ export class GMODP2PRoom {
     if (path === "/api/room/peer-status" && request.method === "POST") {
       const body = await readJson(request);
       const room = await this.getRoom();
-      if (!room || !(await this.hostAuthorized(room, body, request))) return fail("Acceso de anfitrión denegado.", 403, "host_only");
+      if (!room || room.closed || !(await this.hostAuthorized(room, body, request))) return fail("Acceso de anfitrión denegado o sala cerrada.", 403, "host_only");
       if (!validPeer(body.peerId) || !room.members[body.peerId]) return fail("Jugador no encontrado.", 404, "peer_not_found");
       const status = body.status === "connected" ? "connected" : "connecting";
       const old = room.members[body.peerId].status;
@@ -376,7 +388,7 @@ export class GMODP2PRoom {
     if ((path === "/api/room/kick" || path === "/api/room/ban") && request.method === "POST") {
       const body = await readJson(request);
       const room = await this.getRoom();
-      if (!room || !(await this.hostAuthorized(room, body, request))) return fail("Solo el anfitrión puede moderar esta sala.", 403, "host_only");
+      if (!room || room.closed || !(await this.hostAuthorized(room, body, request))) return fail("La sala está cerrada o solo el anfitrión puede moderar.", 403, "host_only");
       if (!validPeer(body.peerId) || body.peerId === room.hostId || !room.members[body.peerId]) return fail("Jugador no válido o ya desconectado.", 404, "peer_not_found");
       const target = room.members[body.peerId];
       const isBan = path === "/api/room/ban";
@@ -393,7 +405,7 @@ export class GMODP2PRoom {
     if (path === "/api/room/unban" && request.method === "POST") {
       const body = await readJson(request);
       const room = await this.getRoom();
-      if (!room || !(await this.hostAuthorized(room, body, request))) return fail("Acceso de anfitrión denegado.", 403, "host_only");
+      if (!room || room.closed || !(await this.hostAuthorized(room, body, request))) return fail("Acceso de anfitrión denegado o sala cerrada.", 403, "host_only");
       if (!validPeer(body.peerId)) return fail("Identificador no válido.");
       delete room.bans[body.peerId];
       await this.save(room);
@@ -406,6 +418,7 @@ export class GMODP2PRoom {
       if (!room) return json({ ok: true, alreadyClosed: true });
       if (body && body.hostId === room.hostId) {
         if (!(await this.hostAuthorized(room, body, request))) return fail("Clave de anfitrión incorrecta.", 403, "host_only");
+        if (room.closed) return json({ ok: true, alreadyClosed: true });
         room.closed = true;
         room.closedAt = Date.now();
         await this.broadcast(room, "room_closed", { reason: "El anfitrión cerró la sala." }, room.hostId, room.members[room.hostId].name, room.hostId);

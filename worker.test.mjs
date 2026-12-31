@@ -137,4 +137,27 @@ const restartedResponse = await restartedRoomObject.fetch(new Request(base + '/a
 const restartedData = await restartedResponse.json();
 assert.equal(restartedResponse.status, 200, 'room state must survive a class instance restart');
 assert.equal(restartedData.members.length, 2);
-console.log('PASS: Durable Object storage survives instance recreation; serialized capacity; per-peer bearer authorization; private keys never exposed in roster; role-limited signaling/chat/heartbeat; host-only moderation; kick/ban/unban; rejoin after kick; stale-member cleanup and room close.');
+
+// A host that stops heartbeating is treated as a closed game session.
+// Guests get an explicit room_closed event, and stale tokens cannot accept joins.
+const hostLostToken = 'HOST-LOST-5678';
+const hostLostGuest = 'hostlostguest0000000000000000001';
+r = await call('/api/room/create', 'POST', { token: hostLostToken, hostId, hostKey, name: 'Host lost test', map: 'gm_construct', maxPlayers: 4, port: 27016, bannedPeerIds: [] });
+assert.equal(r.status, 201);
+r = await call('/api/room/join', 'POST', { token: hostLostToken, peerId: hostLostGuest, name: 'Waiting Guest' });
+assert.equal(r.status, 200);
+const hostLostMemberKey = r.data.memberKey;
+const hostLostObject = env.ROOMS.objects.get(hostLostToken);
+const hostLostRoom = await hostLostObject.state.storage.get('room');
+hostLostRoom.members[hostId].lastSeen = Date.now() - 60000;
+await hostLostObject.state.storage.put('room', hostLostRoom);
+r = await call('/api/room/member-heartbeat', 'POST', { token: hostLostToken, peerId: hostLostGuest }, hostLostMemberKey);
+assert.equal(r.status, 410, 'guest heartbeat should discover expired host lease and closed room');
+r = await call('/api/signal/poll?token=' + hostLostToken + '&peerId=' + hostLostGuest, 'GET', null, hostLostMemberKey);
+assert.equal(r.status, 200);
+assert.ok(r.data.messages.some(x => x.kind === 'room_closed'), 'guest must receive room_closed after host heartbeat expires');
+const lateGuest = 'latejoin0000000000000000000000001';
+r = await call('/api/room/join', 'POST', { token: hostLostToken, peerId: lateGuest, name: 'Late Guest' });
+assert.equal(r.status, 404, 'closed room token must not accept new players');
+
+console.log('PASS: Durable Object storage survives instance recreation; serialized capacity; per-peer bearer authorization; private keys never exposed in roster; role-limited signaling/chat/heartbeat; host-only moderation; kick/ban/unban; rejoin after kick; stale-member cleanup; explicit room close; automatic room closure after host/game heartbeat expiry.');
