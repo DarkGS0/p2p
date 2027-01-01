@@ -8,18 +8,20 @@ class FakeStorage {
   async delete(k) { return this.values.delete(k); }
 }
 class FakeNamespace {
-  constructor() { this.objects = new Map(); }
-  idFromName(name) { return name; }
+  constructor(env) { this.objects = new Map(); this.env = env; }
+  idFromName(name) { return { name, toString() { return name; }, equals(other) { return String(other) === name; } }; }
   get(id) {
-    if (!this.objects.has(id)) {
-      const state = { storage: new FakeStorage() };
-      this.objects.set(id, new GMODP2PRoom(state, {}));
+    const key = String(id);
+    if (!this.objects.has(key)) {
+      const state = { storage: new FakeStorage(), id: { equals(other) { return String(other) === key; } } };
+      this.objects.set(key, new GMODP2PRoom(state, this.env));
     }
-    const obj = this.objects.get(id);
+    const obj = this.objects.get(key);
     return { fetch: req => obj.fetch(req) };
   }
 }
-const env = { ROOMS: new FakeNamespace() };
+const env = {};
+env.ROOMS = new FakeNamespace(env);
 const base = 'https://p2p.test';
 async function call(path, method='GET', body=null, authKey='', clientIp='203.0.113.10') {
   const headers = body ? { 'content-type': 'application/json' } : {};
@@ -36,17 +38,36 @@ const hostKey = 'a'.repeat(64);
 
 let r = await call('/api/health');
 assert.equal(r.status, 200); assert.equal(r.data.persistent, true); assert.equal(r.data.gameTrafficRelayed, true);
+// The public browser starts empty and never exposes a room before the host
+// marks the actual Garry's Mod UDP listener ready.
+r = await call('/api/rooms');
+assert.equal(r.status, 200); assert.deepEqual(r.data.rooms, []);
 // The Worker checks the configured edge rate-limit binding before parsing/dispatch.
 let edgeCount = 0;
 const limitedEnv = Object.assign({}, env, { ROOM_CREATE_LIMIT: { async limit(args) { edgeCount++; assert.equal(typeof args.key, 'string'); return { success: false }; } } });
 const edgeLimitedResponse = await worker.fetch(new Request(base + '/api/room/create', { method: 'POST', headers: { 'content-type': 'application/json', 'cf-connecting-ip': '203.0.113.8' }, body: JSON.stringify({ token: 'EDGE-LIMIT-1234' }) }), limitedEnv);
 assert.equal(edgeLimitedResponse.status, 429, 'edge rate limit must reject create requests before room allocation');
 assert.equal(edgeCount, 1, 'room create must consult edge limiter exactly once');
-r = await call('/api/room/create', 'POST', { token, hostId, hostKey, name: 'Test server', hostName: 'Host', map: 'gm_construct', maxPlayers: 8, port: 27016, bannedPeerIds: [] });
+r = await call('/api/room/create', 'POST', { token, hostId, hostKey, name: 'Test server', hostName: 'Host', map: 'gm_construct', maxPlayers: 8, port: 27016, bannedPeerIds: [], isPublic: true });
 assert.equal(r.status, 201, JSON.stringify(r.data));
+r = await call('/api/rooms');
+assert.equal(r.data.rooms.length, 0, 'a public room must remain hidden until the game UDP listener is ready');
+r = await call('/api/room/ready', 'POST', { token, hostId, hostKey, ready: true }, hostKey);
+assert.equal(r.status, 200); assert.equal(r.data.ready, true);
+r = await call('/api/rooms');
+assert.equal(r.status, 200); assert.equal(r.data.rooms.length, 1, 'ready public room is listed');
+assert.equal(r.data.rooms[0].token, token);
+assert.equal(r.data.rooms[0].name, 'Test server');
+assert.equal(r.data.rooms[0].players, 1);
+assert.equal(JSON.stringify(r.data.rooms[0]).includes(hostKey), false, 'public listing must never expose host credentials');
+// Internal directory mutation cannot be reached through the public Worker URL.
+r = await call('/_directory/upsert?token=' + token, 'POST', { token: 'WXYZ-2345-ABCD', name: 'Injected', map: 'gm_construct', players: 1, maxPlayers: 8 });
+assert.equal(r.status, 404, 'external clients cannot write to the internal directory DO');
 r = await call('/api/room/join', 'POST', { token, peerId: guestId, name: 'Guest' });
 assert.equal(r.status, 200, JSON.stringify(r.data));
 let memberKey = r.data.memberKey;
+r = await call('/api/rooms');
+assert.equal(r.data.rooms[0].players, 2, 'directory player count updates when a guest joins');
 // Only the authenticated host may rename a room; the guest receives the update.
 r = await call('/api/room/rename', 'POST', { token, hostId, hostKey, name: 'My Custom Server' }, hostKey);
 assert.equal(r.status, 200); assert.equal(r.data.name, 'My Custom Server');
@@ -55,6 +76,8 @@ assert.equal(r.status, 403, 'guest cannot rename the room');
 r = await call('/api/room/members?token=' + token + '&peerId=' + guestId, 'GET', null, memberKey);
 assert.equal(r.data.members.find(x => x.id === hostId).name, 'Host', 'room title and host display name are independent');
 assert.equal(r.data.room.name, 'My Custom Server', 'room rename is persisted for room members');
+r = await call('/api/rooms');
+assert.equal(r.data.rooms[0].name, 'My Custom Server', 'public browser reflects authenticated room rename');
 r = await call('/api/signal/poll?token=' + token + '&peerId=' + guestId, 'GET', null, memberKey);
 assert.ok(r.data.messages.some(x => x.kind === 'room_renamed' && x.data.name === 'My Custom Server'), 'guest receives room_renamed event');
 r = await call('/api/info');
@@ -200,12 +223,16 @@ r = await call('/api/room/leave', 'POST', { token, peerId: guestId }, memberKey)
 assert.equal(r.status, 200);
 r = await call('/api/room/leave', 'POST', { token, hostId, hostKey });
 assert.equal(r.status, 200);
+r = await call('/api/rooms');
+assert.equal(r.data.rooms.length, 0, 'closed host room is removed from public server browser');
 
 // Separate room checks stale guest cleanup after the liveness lease expires.
 const staleToken = 'QWER-TYUI-2345';
 const staleGuest = 'stale000000000000000000000000001';
 r = await call('/api/room/create', 'POST', { token: staleToken, hostId, hostKey, name: 'Stale test', map: 'gm_flatgrass', maxPlayers: 4, port: 27016, bannedPeerIds: [] });
 assert.equal(r.status, 201);
+r = await call('/api/room/ready', 'POST', { token: staleToken, hostId, hostKey, ready: true }, hostKey);
+assert.equal(r.status, 200);
 r = await call('/api/room/join', 'POST', { token: staleToken, peerId: staleGuest, name: 'Stale guest' });
 assert.equal(r.status, 200); const staleMemberKey = r.data.memberKey;
 const staleObject = env.ROOMS.objects.get(staleToken);
@@ -228,6 +255,10 @@ r = await call('/api/room/create', 'POST', { token: noPasswordToken, hostId: noP
   name: 'Open room', hostName: 'Owner', map: 'gm_construct', maxPlayers: 4, port: 27016, bannedPeerIds: [] });
 assert.equal(r.status, 201, 'room creation must not require a room password');
 assert.equal(Object.prototype.hasOwnProperty.call(r.data.room, 'passwordProtected'), false, 'room metadata has no password flag');
+r = await call('/api/room/ready', 'POST', { token: noPasswordToken, hostId: noPasswordHost, hostKey, ready: true }, hostKey);
+assert.equal(r.status, 200);
+r = await call('/api/rooms');
+assert.equal(r.data.rooms.length, 0, 'private invite-only rooms are not shown in the public browser');
 r = await call('/api/room/join', 'POST', { token: noPasswordToken, peerId: noPasswordGuest, name: 'Guest' });
 assert.equal(r.status, 200, 'guest joins with invitation token and no separate password');
 const noPasswordRoom = await env.ROOMS.objects.get(noPasswordToken).state.storage.get('room');
@@ -241,6 +272,8 @@ const joinLimitGuest = 'joinlimitguest00000000000000000001';
 r = await call('/api/room/create', 'POST', { token: joinLimitToken, hostId: joinLimitHost, hostKey,
   name: 'Join limit', map: 'gm_construct', maxPlayers: 8, port: 27016, bannedPeerIds: [] });
 assert.equal(r.status, 201);
+r = await call('/api/room/ready', 'POST', { token: joinLimitToken, hostId: joinLimitHost, hostKey, ready: true }, hostKey);
+assert.equal(r.status, 200);
 r = await call('/api/room/join', 'POST', { token: joinLimitToken, peerId: joinLimitGuest, name: 'Join once' }, '', '203.0.113.77');
 assert.equal(r.status, 200);
 for (let i = 0; i < 19; i++) {
@@ -262,6 +295,8 @@ const raceToken = 'ZXCV-ASDF-5678';
 const raceHost = 'racehost000000000000000000000001';
 r = await call('/api/room/create', 'POST', { token: raceToken, hostId: raceHost, hostKey, name: 'Race test', map: 'gm_construct', maxPlayers: 2, port: 27016, bannedPeerIds: [] });
 assert.equal(r.status, 201);
+r = await call('/api/room/ready', 'POST', { token: raceToken, hostId: raceHost, hostKey, ready: true }, hostKey);
+assert.equal(r.status, 200);
 const raceIds = ['raceguest00000000000000000000001', 'raceguest00000000000000000000002'];
 const joins = await Promise.all(raceIds.map((id, i) => call('/api/room/join', 'POST', { token: raceToken, peerId: id, name: 'Race ' + i })));
 assert.equal(joins.filter(x => x.status === 200).length, 1, 'only one guest may join a 2-player room');
@@ -281,6 +316,8 @@ const hostLostToken = 'HOST-LOST-5678';
 const hostLostGuest = 'hostlostguest0000000000000000001';
 r = await call('/api/room/create', 'POST', { token: hostLostToken, hostId, hostKey, name: 'Host lost test', map: 'gm_construct', maxPlayers: 4, port: 27016, bannedPeerIds: [] });
 assert.equal(r.status, 201);
+r = await call('/api/room/ready', 'POST', { token: hostLostToken, hostId, hostKey, ready: true }, hostKey);
+assert.equal(r.status, 200);
 r = await call('/api/room/join', 'POST', { token: hostLostToken, peerId: hostLostGuest, name: 'Waiting Guest' });
 assert.equal(r.status, 200);
 const hostLostMemberKey = r.data.memberKey;
@@ -297,4 +334,4 @@ const lateGuest = 'latejoin0000000000000000000000001';
 r = await call('/api/room/join', 'POST', { token: hostLostToken, peerId: lateGuest, name: 'Late Guest' });
 assert.equal(r.status, 404, 'closed room token must not accept new players');
 
-console.log('PASS: Durable Object storage survives instance recreation; serialized capacity; per-peer bearer authorization; private keys never exposed in roster; role-limited signaling/chat/heartbeat; host-only moderation; kick/ban/unban; rejoin after kick; stale-member cleanup; explicit room close; automatic room closure after host/game heartbeat expiry; password-free invitation-token admission, per-IP join-attempt throttling, bounded JSON body parser, edge rate-limit bindings; authenticated binary WSS relay pairing and byte-preserving bidirectional forwarding; host-only live room rename and guest notification.');
+console.log('PASS: public directory hides unready/private rooms, publishes ready public rooms, updates rename/player counts, removes closed/stale rooms and never exposes host credentials; Durable Object persistence; serialized capacity; per-peer bearer authorization; private keys never exposed in roster; role-limited signaling/chat/heartbeat; host-only moderation; kick/ban/unban; rejoin after kick; stale-member cleanup; explicit room close; automatic room closure after host/game heartbeat expiry; password-free invitation-token admission, per-IP join-attempt throttling, bounded JSON body parser, edge rate-limit bindings; authenticated binary WSS relay pairing and byte-preserving bidirectional forwarding; host-only live room rename and guest notification.');

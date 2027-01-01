@@ -4,7 +4,7 @@
  * No KV or D1 database is used. Direct UDP is preferred; encrypted game datagrams use the binary WebSocket relay only as fallback.
  */
 
-const VERSION = "1.1.2";
+const VERSION = "1.2.0";
 const ROOM_TTL_MS = 30 * 60 * 1000;
 const HOST_IDLE_MS = 45 * 1000;
 const MEMBER_IDLE_MS = 75 * 1000;
@@ -16,6 +16,11 @@ const MAX_SIGNALS_PER_PEER = 128;
 const MAX_CHAT_LENGTH = 700;
 const TOKEN_RE = /^[A-Z2-9]{4}-[A-Z2-9]{4}-[A-Z2-9]{4}$/;
 const PEER_RE = /^[A-Za-z0-9_-]{8,64}$/;
+// The same Durable Object namespace hosts one reserved instance for the public
+// server directory. Its ID is not a valid room token and is never exposed as a
+// routable public endpoint.
+const PUBLIC_DIRECTORY_ID = "__GP2P_PUBLIC_SERVER_DIRECTORY_V1__";
+const PUBLIC_DIRECTORY_STALE_MS = HOST_IDLE_MS + 30000;
 
 const CORS = {
   "Access-Control-Allow-Origin": "*",
@@ -137,18 +142,20 @@ export default {
     if (request.method === "GET" && url.pathname === "/api/info") {
       return json({ ok: true, service: "GMODP2P Signaling", version: VERSION,
         endpoints: [
-          "POST /api/room/create", "POST /api/room/rename", "POST /api/room/join", "GET /api/room/members",
+          "POST /api/room/create", "POST /api/room/ready", "POST /api/room/rename", "POST /api/room/join", "GET /api/rooms", "GET /api/room/members",
           "POST /api/room/heartbeat", "POST /api/room/member-heartbeat", "POST /api/room/peer-status", "POST /api/room/leave",
           "POST /api/room/kick", "POST /api/room/ban", "POST /api/room/unban",
           "GET /api/room/bans", "POST /api/signal/send", "GET /api/signal/poll",
           "POST /api/chat/send", "POST /api/chat/private", "GET /api/relay (WebSocket binary game fallback)"
         ], storage: env && env.ROOMS ? "durable-object-sqlite" : "unavailable", persistent: !!(env && env.ROOMS),
         gameTrafficRelayed: true, gameRelay: "websocket-binary-fallback", hostHeartbeatLeaseSeconds: HOST_IDLE_MS / 1000,
-        note: "UDP directo es la ruta principal. Si no está disponible, /api/relay transporta datagramas binarios cifrados mediante WebSocket seguro. Hay límites de solicitudes en el borde, control de intentos de unión por IP y límites de tamaño y velocidad en el relay." });
+        note: "GET /api/rooms publica únicamente servidores públicos con el juego listo; las salas privadas siguen usando códigos de invitación. UDP directo es la ruta principal. Si no está disponible, /api/relay transporta datagramas binarios cifrados mediante WebSocket seguro. Hay límites de solicitudes en el borde, control de intentos de unión por IP y límites de tamaño y velocidad en el relay." });
     }
     if (request.method === "GET" && url.pathname === "/api/rooms") {
-      // No public browser is used by the launcher; room tokens are private invitations.
-      return json({ ok: true, rooms: [], discovery: "invite-token-only" });
+      if (!env || !env.ROOMS) return fail("Falta el binding Durable Object ROOMS.", 503, "missing_binding");
+      const directoryId = env.ROOMS.idFromName(PUBLIC_DIRECTORY_ID);
+      const directory = env.ROOMS.get(directoryId);
+      return directory.fetch(new Request("https://gp2p-directory.internal/_directory/list", { method: "GET" }));
     }
 
     let token = url.searchParams.get("token") || "";
@@ -173,6 +180,11 @@ export class GMODP2PRoom {
   constructor(state, env) {
     this.state = state;
     this.env = env;
+    this.isPublicDirectory = false;
+    try {
+      this.isPublicDirectory = !!(state && state.id && env && env.ROOMS &&
+        typeof state.id.equals === "function" && state.id.equals(env.ROOMS.idFromName(PUBLIC_DIRECTORY_ID)));
+    } catch (_) { this.isPublicDirectory = false; }
     // Serialize room mutations across awaits. A Durable Object is single-threaded,
     // but separate requests can interleave while storage promises are pending.
     this.serial = Promise.resolve();
@@ -318,6 +330,80 @@ export class GMODP2PRoom {
   async save(room) {
     room.updatedAt = Date.now();
     await this.state.storage.put("room", room);
+    await this.syncPublicDirectory(room);
+  }
+
+  async syncPublicDirectory(room) {
+    if (!this.env || !this.env.ROOMS || this.isPublicDirectory) return;
+    const host = room && room.members && room.members[room.hostId];
+    const shouldPublish = !!(room && room.isPublic && room.ready && !room.closed && host);
+    const entry = shouldPublish ? {
+      token: room.token,
+      name: clean(room.name, "Garry's Mod Server", 48),
+      map: clean(room.map, "gm_construct", 80),
+      players: Object.keys(room.members || {}).length,
+      maxPlayers: clamp(room.maxPlayers, 8, 2, 16),
+      hostName: clean(host.name, "Host", 32),
+      port: clamp(room.port, 27016, 1, 65535),
+      updatedAt: Number(host.lastSeen || room.updatedAt || Date.now())
+    } : { token: room ? room.token : "", remove: true };
+    try {
+      const id = this.env.ROOMS.idFromName(PUBLIC_DIRECTORY_ID);
+      const directory = this.env.ROOMS.get(id);
+      const response = await directory.fetch(new Request("https://gp2p-directory.internal/_directory/upsert", {
+        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(entry)
+      }));
+      if (!response.ok) console.warn("GP2P public directory update failed:", response.status);
+    } catch (error) {
+      // The room signaling/UDP path should continue during a temporary directory
+      // outage. The next host heartbeat retries publication automatically.
+      console.warn("GP2P public directory update failed:", String(error));
+    }
+  }
+
+  async handlePublicDirectory(request) {
+    const url = new URL(request.url);
+    if (url.pathname === "/_directory/list" && request.method === "GET") {
+      const stored = (await this.state.storage.get("publicRooms")) || {};
+      const now = Date.now();
+      let changed = false;
+      for (const token of Object.keys(stored)) {
+        const room = stored[token];
+        // Full rooms remain visible so the browser can show that they are full.
+        if (!room || now - Number(room.updatedAt || 0) > PUBLIC_DIRECTORY_STALE_MS) {
+          delete stored[token]; changed = true;
+        }
+      }
+      if (changed) await this.state.storage.put("publicRooms", stored);
+      const rooms = Object.keys(stored).map(token => stored[token])
+        .sort((a, b) => Number(b.updatedAt || 0) - Number(a.updatedAt || 0)).slice(0, 100);
+      return json({ ok: true, rooms, discovery: "public-ready-rooms", updatedAt: now });
+    }
+    if (url.pathname === "/_directory/upsert" && request.method === "POST") {
+      const body = await readJson(request);
+      if (!body || !validToken(body.token)) return fail("Datos del directorio no válidos.");
+      const stored = (await this.state.storage.get("publicRooms")) || {};
+      if (body.remove === true) delete stored[body.token];
+      else {
+        if (typeof body.name !== "string" || typeof body.map !== "string" ||
+            !Number.isFinite(Number(body.players)) || !Number.isFinite(Number(body.maxPlayers)))
+          return fail("Datos del servidor público no válidos.");
+        const players = clamp(body.players, 1, 1, 16);
+        const maxPlayers = clamp(body.maxPlayers, 8, 2, 16);
+        stored[body.token] = {
+          token: body.token,
+          name: clean(body.name, "Garry's Mod Server", 48),
+          map: clean(body.map, "gm_construct", 80),
+          players, maxPlayers,
+          hostName: clean(body.hostName, "Host", 32),
+          port: clamp(body.port, 27016, 1, 65535),
+          updatedAt: clamp(body.updatedAt, Date.now(), 1, 9007199254740991)
+        };
+      }
+      await this.state.storage.put("publicRooms", stored);
+      return json({ ok: true });
+    }
+    return fail("Ruta interna del directorio no encontrada.", 404, "not_found");
   }
 
   async enqueue(room, peerId, kind, data, from, fromName) {
@@ -393,6 +479,7 @@ export class GMODP2PRoom {
     const url = new URL(request.url);
     const path = url.pathname;
     if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: CORS });
+    if (this.isPublicDirectory) return this.handlePublicDirectory(request);
 
     if (path === "/api/room/create" && request.method === "POST") {
       const body = await readJson(request);
@@ -417,6 +504,8 @@ export class GMODP2PRoom {
         map: clean(body.map, "gm_construct", 80),
         maxPlayers: clamp(body.maxPlayers, 8, 2, 16),
         port: clamp(body.port, 27016, 1, 65535),
+        isPublic: body.isPublic === true,
+        ready: false,
         members: { [body.hostId]: { id: body.hostId, name: hostName, status: "connected", isHost: true, keyHash: await sha256Hex(body.hostKey), joinedAt: now, lastSeen: now } },
         bans,
         revoked: {},
@@ -427,6 +516,17 @@ export class GMODP2PRoom {
       };
       await this.state.storage.put("room", room);
       return json({ ok: true, room: publicRoom(room) }, 201);
+    }
+
+    if (path === "/api/room/ready" && request.method === "POST") {
+      const body = await readJson(request);
+      const room = await this.getRoom();
+      if (!room || room.closed || !(await this.hostAuthorized(room, body, request)))
+        return fail("Acceso de anfitrión denegado o sala cerrada.", 403, "host_only");
+      room.ready = body.ready === true;
+      room.members[room.hostId].lastSeen = Date.now();
+      await this.save(room);
+      return json({ ok: true, ready: room.ready, public: !!room.isPublic });
     }
 
 
@@ -450,6 +550,7 @@ export class GMODP2PRoom {
       if (!body || !validToken(body.token) || !validPeer(body.peerId)) return fail("Token o identificador de jugador no válido.");
       const room = await this.getRoom();
       if (!room || room.closed) return fail("La sala no existe o está cerrada.", 404, "room_not_found");
+      if (!room.ready) return fail("El servidor de Garry's Mod todavía se está iniciando.", 503, "room_not_ready");
       const clientIp = request.headers.get("CF-Connecting-IP") || "unknown";
       const ipHash = await sha256Hex(clientIp);
       const joinGuard = await this.guardJoinAttempt(ipHash);
